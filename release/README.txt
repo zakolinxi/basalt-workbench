@@ -1,3 +1,6 @@
+本目录保留了早期 0.3.1 构建。包含新版工作台、任务右栏和扩展中心的正式 Windows 安装包、便携包及校验文件请从 GitHub Release 下载：
+https://github.com/zakolinxi/basalt-workbench/releases/tag/v0.3.1
+
 BASALT 0.3.1 — Windows x64
 ==========================
 

@@ -6,11 +6,11 @@
 
 Basalt 是 Windows 上的 AI 编程工作台。打开一个本地代码库，选好模型，就能让 Agent 读代码、改文件、跑测试。对话旁边可以看它正在做哪一步、为什么请求执行命令，以及最后改了哪几行。
 
-**[下载 Windows 桌面版](https://github.com/zakolinxi/basalt-workbench/releases/tag/v0.3.0)** · [试用新版任务右栏](preview/Basalt-0.3.1-inspector-windows-x64.zip) · [从源码运行](#从源码运行) · [English](#english)
+**[下载 Windows 桌面版](https://github.com/zakolinxi/basalt-workbench/releases/tag/v0.3.1)** · [Windows 便携包](https://github.com/zakolinxi/basalt-workbench/releases/download/v0.3.1/Basalt-0.3.1-x64-portable.zip) · [从源码运行](#从源码运行) · [English](#english)
 
 ![Basalt 工作台示例：左侧是项目与会话，中间是 Agent 对话，右侧同时显示待办进度与子代理报告入口](docs/screenshots/inspector-plan.png)
 
-*图为 0.3.1 工作区预览版，使用示例任务。右栏可以按状态或计划顺序查看待办，点开子代理即可阅读报告。*
+*图为 0.3.1 桌面版，使用示例任务。右栏可以按状态或计划顺序查看待办，点开子代理即可阅读报告。*
 
 ## 安装
 
@@ -18,8 +18,8 @@ Basalt 是 Windows 上的 AI 编程工作台。打开一个本地代码库，选
 
 | 用途 | 下载与启动 |
 | --- | --- |
-| 日常使用桌面版 | 在 [GitHub 桌面版 v0.3.0 发布页](https://github.com/zakolinxi/basalt-workbench/releases/tag/v0.3.0) 选择 `x64-setup.exe` 安装程序，或下载 `x64-portable.zip` 并完整解压。 |
-| 体验截图里的任务右栏、浅色界面和扩展中心 | 下载[当前工作区的 0.3.1 预览包](preview/Basalt-0.3.1-inspector-windows-x64.zip)，解压到新目录，关闭旧版后运行其中的 `Basalt.exe`。预览版沿用已有工作台数据。[SHA-256 校验值](preview/Basalt-0.3.1-inspector-windows-x64.sha256) |
+| 安装桌面版 | 运行 [Windows x64 安装程序](https://github.com/zakolinxi/basalt-workbench/releases/download/v0.3.1/Basalt_0.3.1_x64-setup.exe)，按向导完成安装。 |
+| 免安装使用 | 下载 [Windows x64 便携包](https://github.com/zakolinxi/basalt-workbench/releases/download/v0.3.1/Basalt-0.3.1-x64-portable.zip)，完整解压并关闭旧版，再运行新目录中的 `Basalt.exe`。[SHA-256 校验值](https://github.com/zakolinxi/basalt-workbench/releases/download/v0.3.1/SHA256SUMS.txt) |
 | 从手机查看任务或处理审批 | 电脑保持运行，在「设置 → 手机连接」开启访问。手机连到同一局域网后扫码，可直接用浏览器配对，也可使用 Android 客户端。[配对与排错](docs/REMOTE.md) |
 
 习惯在终端里工作，可以使用独立的 Go 程序。[Basalt TUI](basalt-tui/README.md)
@@ -40,9 +40,9 @@ Basalt 是 Windows 上的 AI 编程工作台。打开一个本地代码库，选
 
 | 如果你想…… | 从这里开始 |
 | --- | --- |
-| 查看长任务卡在哪一步 | 在预览版右栏打开「任务」。待办保留原计划序号，子代理行显示委派目标和状态，展开可看报告或错误。[右栏近照](docs/screenshots/inspector-detail.png) |
+| 查看长任务卡在哪一步 | 在右栏打开「任务」。待办保留原计划序号，子代理行显示委派目标和状态，展开可看报告或错误。[右栏近照](docs/screenshots/inspector-detail.png) |
 | 同一网关使用不同模型 | 在供应商配置里声明网关实际支持的协议，再用 `/model` 切换模型。路由预览只计算选择结果，手动检测会向服务发送短请求。[模型与协议路由](docs/MODEL_ROUTING.md) |
-| 复用工作流或接入外部工具 | 在扩展中心预览 `SKILL.md` 或插件清单。预览版中新安装的组件默认停用，可以先读说明，再启用 Skill 或连接 MCP 服务器。[扩展中心](docs/EXTENSIONS.md) |
+| 复用工作流或接入外部工具 | 在扩展中心预览 `SKILL.md` 或插件清单。新安装的组件默认停用，可以先读说明，再启用 Skill 或连接 MCP 服务器。[扩展中心](docs/EXTENSIONS.md) |
 | 核对代码和测试结果 | 用右栏的代码视图和 Diff 检查文件改动，也可以打开内置终端自行运行测试。[功能与限制](docs/FEATURES.md) |
 | 生成或编辑图片 | 在「图像工作区」选择图像供应商和模型。图像路由独立于当前的对话模型。[图像模型与参数](docs/IMAGES.md) |
 
@@ -76,7 +76,7 @@ Tauri 会自动启动 Vite 并打开桌面窗口。修改代码后，按需要�
 
 ## English
 
-Basalt is a local-first AI coding workbench for Windows. Bring a tool-capable model, open a repository, and ask the agent to trace a change from source to tests. Review its commands and diffs in the same window. The desktop app stores sessions locally and sends model requests to the provider you choose. [Windows desktop release](https://github.com/zakolinxi/basalt-workbench/releases/tag/v0.3.0) · [Terminal edition](basalt-tui/README.md)
+Basalt is a local-first AI coding workbench for Windows. Bring a tool-capable model, open a repository, and ask the agent to trace a change from source to tests. Review its commands and diffs in the same window. The desktop app stores sessions locally and sends model requests to the provider you choose. [Windows desktop release](https://github.com/zakolinxi/basalt-workbench/releases/tag/v0.3.1) · [Terminal edition](basalt-tui/README.md)
 
 ## 许可与致谢
 
