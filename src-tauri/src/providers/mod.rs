@@ -7,6 +7,7 @@ pub mod ollama;
 pub mod openai_chat;
 pub mod openai_responses;
 pub mod optimize;
+pub mod routing;
 pub mod sse;
 
 use std::path::PathBuf;
@@ -147,6 +148,13 @@ impl ProviderRuntime {
         http::join_url(&self.provider.base_url, suffix)
     }
 
+    /// The planner's path is also the path sent by the adapter. No frontend URL reconstruction.
+    pub fn chat_endpoint(&self, protocol: &str, model: &str) -> AppResult<String> {
+        let path = routing::path(protocol, model, self.provider.stream)
+            .ok_or_else(|| AppError::msg("当前模型 ID 不适用于所选接口"))?;
+        self.endpoint(&path)
+    }
+
     pub fn has_key(&self) -> bool {
         self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
     }
@@ -184,6 +192,7 @@ pub fn mark_capabilities(
     let baseline = capability_baseline(&provider, model_id);
     if !provider.models.iter().any(|model| model.id == model_id) {
         provider.models.push(crate::models::ProviderModel {
+            protocol_override: None,
             id: model_id.to_string(),
             name: model_id.to_string(),
             context_length: None,
@@ -279,12 +288,6 @@ pub fn chat_adapter(protocol: &str) -> AppResult<Box<dyn ChatAdapter>> {
     }
 }
 
-fn protocol_compatible(configured: &str, candidate: &str) -> bool {
-    configured == candidate
-        || (matches!(configured, "openai_chat" | "openai_responses")
-            && matches!(candidate, "openai_chat" | "openai_responses"))
-}
-
 pub fn chat_adapter_for(
     state: &AppState,
     rt: &ProviderRuntime,
@@ -294,11 +297,8 @@ pub fn chat_adapter_for(
         let conn = state.db();
         crate::db::get_model_endpoint(&conn, &rt.provider.id, model)
     };
-    let protocol = endpoint
-        .map(|endpoint| endpoint.protocol)
-        .filter(|protocol| protocol_compatible(&rt.provider.protocol, protocol))
-        .unwrap_or_else(|| rt.provider.protocol.clone());
-    chat_adapter(&protocol)
+    let plan = optimize::route(&rt.provider, model, endpoint.as_ref());
+    chat_adapter(&plan.protocol)
 }
 
 pub fn image_adapter(protocol: &str) -> AppResult<Box<dyn ImageAdapter>> {

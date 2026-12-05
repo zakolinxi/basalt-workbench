@@ -17,7 +17,7 @@ import {
 import { useAppStore, currentProject, currentSession } from "../lib/store";
 import { taskStatusClass, TASK_STATUS_LABEL } from "../lib/format";
 import { pickAndAddProject } from "../lib/project";
-import { Sidebar } from "../components/Sidebar";
+import { toggleWorkspaceSidebar, useNarrowSidebar } from "../lib/sidebarNavigation";
 import { TitlebarDrag } from "../components/WindowControls";
 import { ChatView } from "../components/ChatView";
 import { RightPanel } from "../components/RightPanel";
@@ -40,7 +40,7 @@ export function Workbench() {
       state.tasks.find((item) => item.id === state.activeTaskId) ?? null,
   );
   const newSession = useAppStore((state) => state.newSession);
-  const [dragging, setDragging] = useState<"sidebar" | "right" | "terminal" | null>(
+  const [dragging, setDragging] = useState<"right" | "terminal" | null>(
     null,
   );
   const [terminalMounted, setTerminalMounted] = useState(false);
@@ -51,7 +51,7 @@ export function Workbench() {
 
   const beginResize = useCallback(
     (
-      mode: "sidebar" | "right" | "terminal",
+      mode: "right" | "terminal",
       event: React.PointerEvent<HTMLDivElement>,
     ) => {
       event.preventDefault();
@@ -59,19 +59,14 @@ export function Workbench() {
       const startY = event.clientY;
       const state = useAppStore.getState().layout;
       const initial =
-        mode === "sidebar"
-          ? state.sidebarWidth
-          : mode === "right"
+        mode === "right"
             ? state.rightWidth
             : state.terminalHeight;
       setDragging(mode);
       document.body.style.userSelect = "none";
       document.body.style.cursor = mode === "terminal" ? "row-resize" : "col-resize";
       const move = (moveEvent: PointerEvent) => {
-        if (mode === "sidebar") {
-          const next = Math.max(204, Math.min(440, initial + moveEvent.clientX - startX));
-          setLayout({ sidebarWidth: next });
-        } else if (mode === "right") {
+        if (mode === "right") {
           const next = Math.max(340, Math.min(960, initial - (moveEvent.clientX - startX)));
           setLayout({ rightWidth: next });
         } else {
@@ -102,7 +97,7 @@ export function Workbench() {
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if (useAppStore.getState().view !== "workbench") return;
-      if (!event.ctrlKey) return;
+      if (!event.ctrlKey || event.defaultPrevented || document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       if (event.key.toLowerCase() === "n" && !event.shiftKey) {
         event.preventDefault();
         void newSession();
@@ -111,31 +106,16 @@ export function Workbench() {
         window.dispatchEvent(
           new CustomEvent("basalt:focus-composer", { detail: { mode: "agent" } }),
         );
-      } else if (event.key.toLowerCase() === "b") {
-        event.preventDefault();
-        setLayout({ sidebarCollapsed: !layout.sidebarCollapsed });
+
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [layout.sidebarCollapsed, newSession, setLayout]);
+  }, [newSession]);
 
   return (
     <div className="view">
       <div className="workbench">
-        {!layout.sidebarCollapsed ? (
-          <>
-            <div
-              className="mobile-scrim"
-              onClick={() => setLayout({ sidebarCollapsed: true })}
-            />
-            <Sidebar style={{ width: layout.sidebarWidth }} />
-            <div
-              className={`splitter-col ${dragging === "sidebar" ? "dragging" : ""}`}
-              onPointerDown={(event) => beginResize("sidebar", event)}
-            />
-          </>
-        ) : null}
         <div className="main-area">
           <TopBar />
           {!project ? (
@@ -195,6 +175,8 @@ export function Workbench() {
 }
 
 function TopBar() {
+  const narrow = useNarrowSidebar();
+  const drawer = useAppStore(s=>s.workspaceDrawerOpen);
   const project = useAppStore(currentProject);
   const session = useAppStore(currentSession);
   const task = useAppStore(
@@ -205,14 +187,15 @@ function TopBar() {
   const setLayout = useAppStore((state) => state.setLayout);
   const newSession = useAppStore((state) => state.newSession);
   const terminals = useAppStore((state) => state.terminals);
-  const rightTab = useAppStore((state) => state.rightTab);
+  const setRightTab = useAppStore((state) => state.setRightTab);
 
   return (
     <header className="topbar">
       <div className="breadcrumb">
         <IconButton
-          label={layout.sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
-          onClick={() => setLayout({ sidebarCollapsed: !layout.sidebarCollapsed })}
+          label={(narrow ? !drawer : layout.sidebarCollapsed) ? "展开侧栏" : "收起侧栏"}
+          aria-expanded={narrow ? drawer : !layout.sidebarCollapsed}
+          onClick={toggleWorkspaceSidebar}
         >
           <PanelLeft size={15} />
         </IconButton>
@@ -234,8 +217,8 @@ function TopBar() {
             <button
               className="crumb"
               onClick={() => {
-                const detail = useAppStore.getState().taskDetails[task.id];
-                if (detail) useAppStore.getState().selectTask(task.id);
+                setRightTab("plan");
+                setLayout({ rightCollapsed: false });
               }}
             >
               <span
@@ -268,6 +251,8 @@ function TopBar() {
         </IconButton>
         <IconButton
           label={layout.rightCollapsed ? "展开右侧面板" : "收起右侧面板"}
+          aria-expanded={!layout.rightCollapsed}
+          aria-controls="workbench-inspector"
           onClick={() => setLayout({ rightCollapsed: !layout.rightCollapsed })}
           active={!layout.rightCollapsed}
         >

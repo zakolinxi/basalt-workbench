@@ -1,17 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  Check,
+  ArrowDown,
   CornerDownLeft,
-  FolderOpen,
-  Image as ImageIcon,
-  MessageSquarePlus,
   Pencil,
-  Plus,
-  Server,
-  Sparkles,
   Trash2,
-  X,
   Zap,
 } from "lucide-react";
 import { useAppStore, currentProject, currentSession } from "../lib/store";
@@ -20,6 +12,9 @@ import type { RunMetrics, TaskEvent } from "../lib/types";
 import { Button, IconButton } from "./ui";
 import { MessageItem, StreamingItem } from "./MessageItem";
 import { TaskActivity, isTaskActivityEvent } from "./TaskActivity";
+import { AgentRunStrip, AgentWelcome } from "./AgentConversation";
+import { ApprovalPanel } from "./ApprovalPanel";
+import { sessionTask, sessionApprovals } from "../lib/conversations";
 import { Composer } from "./Composer";
 
 function formatRunTime(ms: number): string {
@@ -35,45 +30,17 @@ function formatRunRate(tokens: number, durationMs: number): string {
   return `${(tokens / (durationMs / 1000)).toFixed(1).replace(/\.0$/, "")}`;
 }
 
-function formatApprovalArgs(name: string, args: Record<string, unknown>): string {
-  if (name === "write_file") {
-    const content = String(args.content ?? "");
-    return `PATH ${String(args.path ?? "")}\n\n${
-      content.length > 500 ? `${content.slice(0, 500)}…` : content
-    }`;
-  }
-  if (name === "apply_patch") {
-    const shorten = (value: unknown) => {
-      const text = String(value ?? "");
-      return text.length > 180 ? `${text.slice(0, 180)}…` : text;
-    };
-    return `PATH ${String(args.path ?? "")}\n\n- ${shorten(args.old_string)}\n+ ${shorten(
-      args.new_string,
-    )}`;
-  }
-  if (name === "run_command" || name === "run_tests") {
-    return `$ ${String(args.command ?? "")}\nCWD ${String(args.cwd ?? ".")}`;
-  }
-  const text = JSON.stringify(args, null, 2);
-  return text.length > 500 ? `${text.slice(0, 500)}…` : text;
-}
-
 export function ChatView() {
   const project = useAppStore(currentProject);
   const session = useAppStore(currentSession);
   const messages = useAppStore((state) => state.messages);
   const streams = useAppStore((state) => state.streams);
-  const activeTaskId = useAppStore((state) => state.activeTaskId);
-  const taskDetail = useAppStore((state) =>
-    state.activeTaskId ? state.taskDetails[state.activeTaskId] : undefined,
-  );
+  const selectedTaskId = useAppStore(state=>state.activeTaskId);
   const activeChat = useAppStore((state) => state.activeChat);
-  const pendingApprovals = useAppStore((state) => state.pendingApprovals);
+  const allApprovals = useAppStore((state) => state.pendingApprovals);
   const providers = useAppStore((state) => state.providers);
-  const newSession = useAppStore((state) => state.newSession);
   const setView = useAppStore((state) => state.setView);
   const retryChat = useAppStore((state) => state.retryChat);
-  const resolveApproval = useAppStore((state) => state.resolveApproval);
   const resumeTask = useAppStore((state) => state.resumeTask);
   const tasks = useAppStore((state) => state.tasks);
   const queuedMessages = useAppStore((state) => state.queuedMessages);
@@ -82,7 +49,11 @@ export function ChatView() {
   const interruptQueuedMessage = useAppStore(
     (state) => state.interruptQueuedMessage,
   );
-  const task = tasks.find((item) => item.id === activeTaskId) ?? null;
+  const task = useMemo(()=>sessionTask(tasks,session?.id??null,selectedTaskId),[tasks,session?.id,selectedTaskId]);
+  const activeTaskId = task?.id ?? null;
+  const taskDetail = useAppStore(s=>activeTaskId ? s.taskDetails[activeTaskId] : undefined);
+  const pendingApprovals = useMemo(()=>sessionApprovals(allApprovals,tasks,session?.id??null),[allApprovals,tasks,session?.id]);
+  const [away,setAway] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -118,7 +89,7 @@ export function ChatView() {
   const taskActive = Boolean(
     taskStatus && ["queued", "running", "waitingApproval"].includes(taskStatus),
   );
-  const streamActive = currentStreams.length > 0 || Boolean(activeChat);
+  const streamActive = currentStreams.length > 0 || Boolean(activeChat && activeChat.sessionId === session?.id);
   const metricsTaskId =
     activeTaskId && lastMessage?.taskId === activeTaskId ? activeTaskId : null;
   const taskMessages = useMemo(
@@ -137,7 +108,7 @@ export function ChatView() {
       const slice = taskActivityEvents.filter(
         (event) =>
           event.createdAt >= message.createdAt &&
-          (!next || event.createdAt <= next.createdAt),
+          (!next || event.createdAt < next.createdAt),
       );
       if (slice.length > 0) map.set(message.id, slice);
     });
@@ -211,13 +182,14 @@ export function ChatView() {
     messages.length,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     stick.current = true;
+    setAway(false);
     setRunMetrics(null);
   }, [session?.id]);
 
   useEffect(() => {
-    if (lastMessage?.role === "user") stick.current = true;
+    if (lastMessage?.role === "user") { stick.current = true; setAway(false); const pane=scrollRef.current; if(pane)pane.scrollTop=pane.scrollHeight; }
   }, [lastMessage?.id, lastMessage?.role]);
 
   useLayoutEffect(() => {
@@ -242,6 +214,7 @@ export function ChatView() {
     if (!element) return;
     stick.current =
       element.scrollHeight - element.scrollTop - element.clientHeight < 90;
+    setAway(!stick.current);
   };
 
   const prompt = (text: string, mode: "chat" | "agent") => {
@@ -253,7 +226,7 @@ export function ChatView() {
   const hasContent = messages.length > 0 || currentStreams.length > 0 || activeTaskId;
 
   return (
-    <div className="chat-col">
+    <div className="chat-col agent-conversation">
       <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}>
         {hasContent ? (
           <div className="messages" ref={contentRef}>
@@ -275,7 +248,7 @@ export function ChatView() {
               <StreamingItem
                 key={stream.messageId}
                 text={stream.text}
-                model={session?.model}
+                model={tasks.find(t=>t.id===stream.taskId)?.model ?? session?.model}
               />
             ))}
             {trailingActivity.length > 0 ? (
@@ -286,123 +259,11 @@ export function ChatView() {
             <div ref={endRef} />
           </div>
         ) : (
-          <div className="chat-empty">
-            <div className="chat-empty-inner">
-              <div className="brand-line">
-                <span className="brand-mark">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-                <div>
-                  <h1>{session ? "开始一段新的工作" : project?.name ?? "Basalt"}</h1>
-                  <div className="sub">BASALT · AI ENGINEERING WORKBENCH</div>
-                </div>
-              </div>
-              <p>
-                对话用于分析和讨论；切换到 Agent 后，模型可以在授权项目内读取文件、执行命令、
-                修改代码，并对每一次写入和命令请求你的审批。
-              </p>
-              {chatProviders.length === 0 ? (
-                <div className="warning-box" style={{ marginBottom: 18 }}>
-                  尚未配置可用的对话供应商。请先到供应商页面配置真实 API。
-                </div>
-              ) : null}
-              <div className="empty-actions">
-                {session ? (
-                  <Button onClick={() => void newSession()}>
-                    <MessageSquarePlus size={13} /> 新会话
-                  </Button>
-                ) : (
-                  <Button variant="primary" onClick={() => void newSession()}>
-                    <Plus size={13} /> 新建会话
-                  </Button>
-                )}
-                <Button onClick={() => setView("providers")}>
-                  <Server size={13} /> 配置供应商
-                </Button>
-                {project ? (
-                  <Button
-                    onClick={() =>
-                      prompt("请先概览项目结构，再为我总结关键模块与入口文件。", "agent")
-                    }
-                  >
-                    <Sparkles size={13} /> 让 Agent 理解项目
-                  </Button>
-                ) : null}
-              </div>
-              <div className="empty-grid">
-                <button
-                  className="empty-cell"
-                  style={{ textAlign: "left" }}
-                  onClick={() =>
-                    prompt("解释一下这个项目的架构和主要入口。", "chat")
-                  }
-                >
-                  <MessageSquarePlus size={14} />
-                  <span>
-                    <span className="t">与模型讨论</span>
-                    <span className="d">多轮对话、Markdown、流式输出与附件。</span>
-                  </span>
-                </button>
-                <button
-                  className="empty-cell"
-                  style={{ textAlign: "left" }}
-                  onClick={() =>
-                    prompt("检查项目当前 Git 变更，指出潜在风险。", "agent")
-                  }
-                >
-                  <Sparkles size={14} />
-                  <span>
-                    <span className="t">派发 Agent 任务</span>
-                    <span className="d">计划、工具调用、真实 Diff 与测试结果。</span>
-                  </span>
-                </button>
-                <button
-                  className="empty-cell"
-                  style={{ textAlign: "left" }}
-                  onClick={() => prompt("/img 一张极简的黑白玄武岩纹理海报", "chat")}
-                >
-                  <ImageIcon size={14} />
-                  <span>
-                    <span className="t">对话内生图</span>
-                    <span className="d">使用独立 Image Provider，不依赖聊天模型。</span>
-                  </span>
-                </button>
-                <button
-                  className="empty-cell"
-                  style={{ textAlign: "left" }}
-                  onClick={() =>
-                    prompt("为项目补充一个可运行的测试并执行失败分析。", "agent")
-                  }
-                >
-                  <FolderOpen size={14} />
-                  <span>
-                    <span className="t">端到端修改</span>
-                    <span className="d">修改 → Diff → 终端 → 验证 → 审查。</span>
-                  </span>
-                </button>
-              </div>
-            </div>
-          </div>
+          <AgentWelcome project={project?.name || "Basalt"} ready={!!chatProviders.length} onPrompt={prompt} onConfigure={()=>setView("providers")}/>
         )}
       </div>
-
-      {taskActive && task ? (
-        <div className="chat-runbar">
-          <div className="run-status">
-            <span className="spinner" style={{ width: 10, height: 10 }} />
-            <span className="run-status-label">
-              {task.status === "queued"
-                ? "任务排队中"
-                : task.status === "waitingApproval"
-                  ? "等待审批"
-                  : "Agent 正在执行"}
-            </span>
-            <span className="run-status-spacer" />
-          </div>
-        </div>
-      ) : null}
+      {away && hasContent && <div className="chat-jump"><button onClick={()=>{stick.current=true;setAway(false);const pane=scrollRef.current;if(pane)pane.scrollTop=pane.scrollHeight;}}><ArrowDown size={13}/>回到最新消息</button></div>}
+      {taskActive && task && <AgentRunStrip task={task} waiting={pendingApprovals.some(a=>a.taskId===task.id)}/>}
       {runNotice || (showRunStats && runMetrics) ? (
         <div className="chat-runbar">
           <div className="run-footer">
@@ -484,53 +345,7 @@ export function ChatView() {
       ) : null}
 
       <div className="composer-wrap">
-        {pendingApprovals.length > 0 ? (
-          <div className="approval-bar">
-            <div className="approval-bar-head">
-              <AlertTriangle size={12} />
-              需要你的授权 · {pendingApprovals.length} 项操作暂停中
-            </div>
-            {pendingApprovals.slice(0, 3).map((approval) => {
-              const task = tasks.find((item) => item.id === approval.taskId);
-              return (
-                <div className="approval-item" key={approval.callId}>
-                  <div className="info">
-                    <div className="tool">
-                      {approval.name}
-                      {task ? (
-                        <span
-                          className="muted"
-                          style={{ fontFamily: "var(--font-ui)", fontSize: 10, marginLeft: 8 }}
-                        >
-                          {task.title}
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="reason">{approval.reason}</div>
-                    <div className="args">
-                      {formatApprovalArgs(approval.name, approval.args)}
-                    </div>
-                  </div>
-                  <div className="row" style={{ gap: 5, flex: "none" }}>
-                    <Button
-                      size="xs"
-                      variant="primary"
-                      onClick={() => void resolveApproval(approval.callId, true)}
-                    >
-                      <Check size={10} /> 批准
-                    </Button>
-                    <Button
-                      size="xs"
-                      onClick={() => void resolveApproval(approval.callId, false)}
-                    >
-                      <X size={10} /> 拒绝
-                    </Button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
+        {pendingApprovals.length>0 && <ApprovalPanel key={session?.id} requests={pendingApprovals} tasks={tasks}/>}
         <Composer />
       </div>
     </div>

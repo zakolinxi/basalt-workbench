@@ -3,7 +3,7 @@ use serde::Deserialize;
 use tauri::State;
 use uuid::Uuid;
 
-use crate::db::{get_project, load_settings, now, row_to_session};
+use crate::db::{get_project, now, row_to_session};
 use crate::error::{AppError, AppResult};
 use crate::messaging;
 use crate::models::{Message, Session};
@@ -42,17 +42,9 @@ pub fn session_create(
     if let Some(project_id) = input.project_id.as_deref().filter(|id| !id.is_empty()) {
         get_project(&conn, project_id)?;
     }
-    let settings = load_settings(&conn);
-    let provider_id = input
-        .provider_id
-        .filter(|id| !id.is_empty())
-        .or_else(|| Some(settings.routing.chat.provider_id))
-        .filter(|id| !id.is_empty());
-    let model = input
-        .model
-        .filter(|m| !m.is_empty())
-        .or_else(|| Some(settings.routing.chat.model))
-        .filter(|m| !m.is_empty());
+    // A new session follows the selected mode's defaults until a model is actually chosen.
+    let provider_id = input.provider_id.filter(|id| !id.is_empty());
+    let model = input.model.filter(|id| !id.is_empty());
     let title = input
         .title
         .map(|t| t.trim().to_string())

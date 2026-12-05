@@ -41,7 +41,11 @@ fn normalize_role(role: &str) -> String {
     }
 }
 
-fn resolve_route(state: &AppState, task: &Task, role: &str) -> AppResult<(ProviderRuntime, String)> {
+fn resolve_route(
+    state: &AppState,
+    task: &Task,
+    role: &str,
+) -> AppResult<(ProviderRuntime, String)> {
     let settings = {
         let conn = state.db();
         load_settings(&conn)
@@ -123,7 +127,7 @@ fn insert_run(state: &AppState, task: &Task, spec: &AgentSpec) -> AppResult<()> 
     Ok(())
 }
 
-fn finish_run(state: &AppState, outcome: &RunOutcome) {
+fn finish_run(state: &AppState, task_id: &str, outcome: &RunOutcome) {
     let conn = state.db();
     let _ = conn.execute(
         "UPDATE subagent_runs SET provider_id = ?2, model = ?3, status = ?4, report = ?5,
@@ -139,6 +143,18 @@ fn finish_run(state: &AppState, outcome: &RunOutcome) {
             outcome.tool_calls as i64,
             now()
         ],
+    );
+    drop(conn); // push_task_event takes the database lock separately.
+    push_task_event(
+        state,
+        task_id,
+        "SubagentCompleted",
+        json!({
+            "runId": outcome.id, "role": outcome.role, "task": outcome.task,
+            "status": outcome.status, "providerId": outcome.provider_id, "model": outcome.model,
+            "report": outcome.report, "error": outcome.error,
+            "rounds": outcome.rounds, "toolCalls": outcome.tool_calls
+        }),
     );
 }
 
@@ -165,21 +181,7 @@ async fn run_one(
                 rounds: 0,
                 tool_calls: 0,
             };
-            finish_run(state, &outcome);
-            push_task_event(
-                state,
-                &task.id,
-                "SubagentCompleted",
-                json!({
-                    "runId": outcome.id,
-                    "role": outcome.role,
-                    "task": outcome.task,
-                    "status": outcome.status,
-                    "error": outcome.error,
-                    "rounds": 0,
-                    "toolCalls": 0
-                }),
-            );
+            finish_run(state, &task.id, &outcome);
             return outcome;
         }
     };
@@ -262,7 +264,7 @@ async fn run_one(
                 rounds: round.saturating_sub(1),
                 tool_calls: tool_count,
             };
-            finish_run(state, &outcome);
+            finish_run(state, &task.id, &outcome);
             return outcome;
         }
         let request = ChatRequest {
@@ -277,14 +279,7 @@ async fn run_one(
         let mut noop = |_: &str| {};
         let mut retry = |_: u32, _: &AppError| {};
         let result = run_round(
-            state,
-            &rt,
-            &model,
-            &request,
-            cancel,
-            &recovery,
-            &mut noop,
-            &mut retry,
+            state, &rt, &model, &request, cancel, &recovery, &mut noop, &mut retry,
         )
         .await;
         let round_result = match result {
@@ -312,21 +307,7 @@ async fn run_one(
                     rounds: round.saturating_sub(1),
                     tool_calls: tool_count,
                 };
-                finish_run(state, &outcome);
-                push_task_event(
-                    state,
-                    &task.id,
-                    "SubagentCompleted",
-                    json!({
-                        "runId": outcome.id,
-                        "role": outcome.role,
-                        "task": outcome.task,
-                        "status": outcome.status,
-                        "error": outcome.error,
-                        "rounds": outcome.rounds,
-                        "toolCalls": outcome.tool_calls
-                    }),
-                );
+                finish_run(state, &task.id, &outcome);
                 return outcome;
             }
         };
@@ -361,21 +342,7 @@ async fn run_one(
                 rounds: round,
                 tool_calls: tool_count,
             };
-            finish_run(state, &outcome);
-            push_task_event(
-                state,
-                &task.id,
-                "SubagentCompleted",
-                json!({
-                    "runId": outcome.id,
-                    "role": outcome.role,
-                    "task": outcome.task,
-                    "status": outcome.status,
-                    "report": outcome.report,
-                    "rounds": outcome.rounds,
-                    "toolCalls": outcome.tool_calls
-                }),
-            );
+            finish_run(state, &task.id, &outcome);
             return outcome;
         }
         messages.push(ChatMessage {
@@ -400,7 +367,7 @@ async fn run_one(
                     rounds: round,
                     tool_calls: tool_count,
                 };
-                finish_run(state, &outcome);
+                finish_run(state, &task.id, &outcome);
                 return outcome;
             }
             tool_count += 1;
@@ -433,7 +400,7 @@ async fn run_one(
                         rounds: round,
                         tool_calls: tool_count,
                     };
-                    finish_run(state, &outcome);
+                    finish_run(state, &task.id, &outcome);
                     return outcome;
                 }
                 Err(err) => serde_json::to_string(&json!({

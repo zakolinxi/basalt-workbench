@@ -19,6 +19,7 @@ export interface ModelCapabilities {
 }
 
 export interface ProviderModel {
+  protocolOverride?: string | null;
   id: string;
   name: string;
   contextLength?: number | null;
@@ -29,6 +30,7 @@ export interface ProviderModel {
 export type ProviderCategory = "chat" | "image";
 
 export interface Provider {
+  gatewayProtocols?: string[];
   id: string;
   name: string;
   category: ProviderCategory;
@@ -53,6 +55,7 @@ export interface Provider {
 }
 
 export interface ProviderInput {
+  gatewayProtocols?: string[];
   id?: string;
   name: string;
   category: ProviderCategory;
@@ -72,6 +75,9 @@ export interface ProviderInput {
 }
 
 export interface ProviderTestResult {
+  /** Optional for compatibility with older desktop gateways. */
+  httpStatus?: number | null;
+  discoveredCount?: number | null;
   ok: boolean;
   message: string;
   latencyMs: number;
@@ -111,6 +117,7 @@ export interface Session {
 }
 
 export type ReasoningEffort =
+  | "auto"
   | "off"
   | "minimal"
   | "low"
@@ -319,10 +326,14 @@ export interface RunMetrics {
 }
 
 export interface ModelEndpointView {
+  reason?: "invalid_model_path" | "model_pin" | "verified_endpoint" | "declared_family" | "official_family" | "unknown_model" | "family_unavailable" | "provider_default";
+  probeProtocols?: string[];
+  requestPath?: string | null;
+  selection: "pinned" | "detected" | "recommended" | "configured";
   model: string;
   protocol: string;
   latencyMs?: number | null;
-  checkedAt: string;
+  checkedAt?: string | null;
   recommendedProtocol?: string | null;
   costTier?: string | null;
   speed?: string | null;
@@ -433,6 +444,7 @@ export interface ToolInfo {
   requiresApproval: boolean;
 }
 
+export interface ExtensionPreview {kind:"skill"|"plugin";name:string;version:string;description:string;digest:string;instructions:string|null;truncated:boolean;skills:string[];servers:{name:string;transport:string;target?:string;requestedAutoApprove:boolean}[];}
 export interface InstalledPlugin {
   id: string;
   name: string;
@@ -526,7 +538,7 @@ export interface ApprovalRequest {
 
 export type ThemeMode = "dark" | "light" | "system";
 
-export type ThemePalette = "basalt" | "forest" | "mint" | "honey" | "parchment";
+export type ThemePalette = "basalt" | "forest" | "mint" | "honey" | "parchment" | "ocean" | "iris";
 export type Language = "zh-CN" | "en-US" | "ja-JP" | "ko-KR";
 
 export type CornerStyle = "sharp" | "round";

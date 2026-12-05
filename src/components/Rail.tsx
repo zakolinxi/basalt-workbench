@@ -1,142 +1,323 @@
-import { LayoutGrid, Server, Image as ImageIcon, Puzzle, Settings, Sun, Moon, Laptop } from "lucide-react";
-import { openExternal } from "../lib/platform";
-import { useEffect, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type CSSProperties,
+  type PointerEvent,
+} from "react";
+import {
+  ArrowUpRight,
+  Blocks,
+  Cable,
+  Images,
+  Laptop,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelsTopLeft,
+  Settings2,
+  Sun,
+  X,
+} from "lucide-react";
 import { useAppStore } from "../lib/store";
-import { resolveTheme } from "../lib/theme";
-import type { ThemeMode } from "../lib/types";
+import { openExternal } from "../lib/platform";
+import {
+  clampSidebarWidth,
+  toggleWorkspaceSidebar,
+  useNarrowSidebar,
+} from "../lib/sidebarNavigation";
+import { Sidebar } from "./Sidebar";
+import "./navigation.css";
 
-const GITHUB_URL = "https://github.com/zakolinxi/basalt-workbench";
-
-const navItems = [
-  { view: "workbench" as const, label: "工作台", icon: LayoutGrid },
-  { view: "providers" as const, label: "供应商", icon: Server },
-  { view: "extensions" as const, label: "扩展", icon: Puzzle },
-  { view: "images" as const, label: "图像工作区", icon: ImageIcon },
-];
-
-export function Rail() {
-  const view = useAppStore((state) => state.view);
-  const setView = useAppStore((state) => state.setView);
-  const notify = useAppStore((state) => state.notify);
-  const theme = useAppStore((state) => state.settings.theme);
-  const setTheme = useAppStore((state) => state.setTheme);
-  const pending = useAppStore((state) => state.pendingApprovals.length);
-  const running = useAppStore((state) =>
-    state.tasks.some(
-      (task) => task.status === "running" || task.status === "waitingApproval",
-    ),
-  );
-  const [resolved, setResolved] = useState(resolveTheme(theme));
-
-  useEffect(() => {
-    setResolved(resolveTheme(theme));
-    if (theme !== "system") return;
-    const media = window.matchMedia("(prefers-color-scheme: light)");
-    const listener = () => setResolved(resolveTheme("system"));
-    media.addEventListener("change", listener);
-    return () => media.removeEventListener("change", listener);
-  }, [theme]);
-
-  const nextTheme: Record<ThemeMode, ThemeMode> = {
-    dark: "light",
-    light: "system",
-    system: "dark",
-  };
-
+const destinations = [
+  { id: "workbench", label: "工作台", Icon: PanelsTopLeft },
+  { id: "providers", label: "供应商", Icon: Cable },
+  { id: "extensions", label: "扩展", Icon: Blocks },
+  { id: "images", label: "图像工作区", Icon: Images },
+  { id: "settings", label: "设置", Icon: Settings2 },
+] as const;
+const themeCycle = { dark: "light", light: "system", system: "dark" } as const;
+function Mark() {
   return (
-    <nav className="rail">
-      <button
-        className="rail-brand"
-        onClick={() => setView("workbench")}
-        title="BASALT · AI Engineering Workbench"
-      >
-        <span className="brand-mark">
-          <span />
-          <span />
-          <span />
-        </span>
-      </button>
-      <div className="rail-nav">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          return (
-            <button
-              key={item.view}
-              className={`rail-btn ${view === item.view ? "active" : ""}`}
-              title={item.label}
-              aria-label={item.label}
-              onClick={() => setView(item.view)}
-            >
-              <Icon size={17} strokeWidth={1.6} />
-              {item.view === "workbench" && (pending > 0 || running) ? (
-                <span
-                  className="badge-dot"
-                  style={pending > 0 ? { background: "var(--warn)" } : undefined}
-                />
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
-      <div className="rail-spacer" />
+    <span className="sn-mark" aria-hidden="true">
+      <i />
+      <i />
+      <i />
+    </span>
+  );
+}
+function Destinations({ mobile = false }: { mobile?: boolean }) {
+  const view = useAppStore((s) => s.view),
+    setView = useAppStore((s) => s.setView);
+  const pending = useAppStore((s) => s.pendingApprovals.length);
+  return (
+    <nav className="sn-links" aria-label="主导航">
+      {destinations
+        .filter((d) => mobile || d.id !== "settings")
+        .map(({ id, label, Icon }) => (
+          <button
+            type="button"
+            key={id}
+            className="sn-link"
+            data-page={id}
+            aria-current={view === id ? "page" : undefined}
+            aria-label={label}
+            title={label}
+            onClick={() => setView(id)}
+          >
+            <Icon size={17} strokeWidth={1.65} />
+            <span className="sn-text">{label}</span>
+            {id === "workbench" && pending > 0 && (
+              <span className="sn-pending" title="等待审批">
+                {pending}
+              </span>
+            )}
+          </button>
+        ))}
+    </nav>
+  );
+}
+function Utilities() {
+  const theme = useAppStore((s) => s.settings.theme),
+    setTheme = useAppStore((s) => s.setTheme),
+    view = useAppStore((s) => s.view),
+    setView = useAppStore((s) => s.setView);
+  const ThemeIcon = theme === "system" ? Laptop : theme === "dark" ? Moon : Sun;
+  return (
+    <footer className="sn-utilities">
       <button
         type="button"
-        className="rail-btn rail-github"
-        aria-label="GitHub 仓库"
-        onClick={() => {
-          void openExternal(GITHUB_URL).catch((error) =>
-            notify("error", "打开 GitHub 失败", String(error)),
-          );
-        }}
-      >
-        <svg
-          viewBox="0 0 24 24"
-          width="17"
-          height="17"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22" />
-        </svg>
-        <span className="rail-tooltip">GitHub</span>
-      </button>
-      <button
-        className="rail-btn"
-        title={`主题：${theme === "dark" ? "深色" : theme === "light" ? "浅色" : "跟随系统"}`}
-        aria-label="切换主题"
-        onClick={() => void setTheme(nextTheme[theme])}
-      >
-        {resolved === "dark" ? (
-          <Moon size={16} strokeWidth={1.6} />
-        ) : (
-          <Sun size={16} strokeWidth={1.6} />
-        )}
-        {theme === "system" ? (
-          <span
-            style={{
-              position: "absolute",
-              bottom: 3,
-              right: 5,
-              fontSize: 7,
-              color: "var(--fg-3)",
-            }}
-          >
-            <Laptop size={8} />
-          </span>
-        ) : null}
-      </button>
-      <button
-        className={`rail-btn ${view === "settings" ? "active" : ""}`}
+        className="sn-settings"
+        aria-current={view === "settings" ? "page" : undefined}
         title="设置"
         aria-label="设置"
-        onClick={() => setView("settings")}
+        onClick={() =>
+          setView("settings", () =>
+            useAppStore.getState().setWorkspaceDrawer(false),
+          )
+        }
       >
-        <Settings size={17} strokeWidth={1.6} />
+        <Settings2 size={16} />
+        <span className="sn-text">设置</span>
       </button>
-    </nav>
+      <button
+        type="button"
+        aria-label="切换主题"
+        title="切换主题"
+        onClick={() => void setTheme(themeCycle[theme])}
+      >
+        <ThemeIcon size={15} />
+      </button>
+      <button
+        type="button"
+        aria-label="GitHub 仓库"
+        title="GitHub 仓库"
+        onClick={() =>
+          void openExternal(
+            "https://github.com/zakolinxi/basalt-workbench",
+          ).catch((e) =>
+            useAppStore
+              .getState()
+              .notify("error", "打开 GitHub 失败", String(e)),
+          )
+        }
+      >
+        <ArrowUpRight size={16} />
+      </button>
+    </footer>
+  );
+}
+function ResizeEdge() {
+  const width = useAppStore((s) => s.layout.sidebarWidth),
+    set = useAppStore((s) => s.setLayout);
+  const drag = useRef<{ x: number; w: number } | null>(null);
+  const move = (e: PointerEvent<HTMLDivElement>) => {
+    if (drag.current)
+      set({
+        sidebarWidth: clampSidebarWidth(
+          drag.current.w + e.clientX - drag.current.x,
+        ),
+      });
+  };
+  return (
+    <div
+      className="sn-resize"
+      role="separator"
+      aria-label="调整侧栏宽度"
+      aria-orientation="vertical"
+      aria-valuemin={232}
+      aria-valuemax={380}
+      aria-valuenow={clampSidebarWidth(width)}
+      tabIndex={0}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { x: e.clientX, w: clampSidebarWidth(width) };
+      }}
+      onPointerMove={move}
+      onPointerUp={(e) => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId))
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        drag.current = null;
+      }}
+      onLostPointerCapture={() => {
+        drag.current = null;
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          set({
+            sidebarWidth: clampSidebarWidth(
+              width + (e.key === "ArrowLeft" ? -12 : 12),
+            ),
+          });
+        }
+      }}
+    />
+  );
+}
+function WorkspaceDrawer() {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const close = () => useAppStore.getState().setWorkspaceDrawer(false);
+  useLayoutEffect(() => {
+    const d = dialog.current;
+    d?.showModal();
+    return () => d?.close();
+  }, []);
+  return (
+    <dialog
+      className="sn-drawer"
+      ref={dialog}
+      aria-label="工作区与会话"
+      onKeyDown={(e) => {
+        if (
+          e.target instanceof Element &&
+          e.target.closest("dialog") === dialog.current &&
+          e.ctrlKey &&
+          e.key.toLowerCase() === "b"
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          close();
+        }
+      }}
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+      onClick={(e) => {
+        if (e.target === dialog.current) {
+          const r = dialog.current!.getBoundingClientRect();
+          if (
+            e.clientX > r.right ||
+            e.clientX < r.left ||
+            e.clientY < r.top ||
+            e.clientY > r.bottom
+          )
+            close();
+        }
+      }}
+    >
+      <header className="sn-header">
+        <Mark />
+        <strong>Basalt</strong>
+        <button
+          type="button"
+          autoFocus
+          className="sn-collapse"
+          aria-label="关闭侧栏"
+          title="关闭侧栏"
+          onClick={close}
+        >
+          <X size={17} />
+        </button>
+      </header>
+      <Sidebar />
+      <Utilities />
+    </dialog>
+  );
+}
+export function Rail() {
+  const narrow = useNarrowSidebar(),
+    collapsed = useAppStore((s) => s.layout.sidebarCollapsed),
+    width = useAppStore((s) => s.layout.sidebarWidth),
+    drawer = useAppStore((s) => s.workspaceDrawerOpen);
+  useEffect(() => {
+    const handle = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        e.repeat ||
+        e.isComposing ||
+        !e.ctrlKey ||
+        e.shiftKey ||
+        e.altKey ||
+        e.key.toLowerCase() !== "b" ||
+        document.querySelector(
+          'dialog[open], [role="dialog"][aria-modal="true"]',
+        )
+      )
+        return;
+      e.preventDefault();
+      toggleWorkspaceSidebar();
+    };
+    window.addEventListener("keydown", handle);
+    return () => window.removeEventListener("keydown", handle);
+  }, []);
+  const setView = useAppStore((s) => s.setView),
+    version = useAppStore((s) => s.appVersion);
+  useEffect(() => {
+    if (!narrow && drawer) useAppStore.getState().setWorkspaceDrawer(false);
+  }, [narrow, drawer]);
+  if (narrow)
+    return (
+      <>
+        <div className="sn-tabs">
+          <Destinations mobile />
+        </div>
+        {drawer && <WorkspaceDrawer />}
+      </>
+    );
+  return (
+    <aside
+      className="sn-shell"
+      data-compact={collapsed}
+      aria-label="应用侧栏"
+      style={{ "--sn-width": `${clampSidebarWidth(width)}px` } as CSSProperties}
+    >
+      <header className="sn-header">
+        {!collapsed && (
+          <>
+            <button
+              className="sn-home"
+              onClick={() => setView("workbench")}
+              aria-label="Basalt 工作台"
+            >
+              <Mark />
+              <strong>Basalt</strong>
+            </button>
+            <small data-i18n-skip="true">{version ? `v${version}` : ""}</small>
+          </>
+        )}
+        <button
+          type="button"
+          className={collapsed ? "sn-expand" : "sn-collapse"}
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
+          title={collapsed ? "展开侧栏" : "收起侧栏"}
+          onClick={toggleWorkspaceSidebar}
+        >
+          {collapsed ? (
+            <PanelLeftOpen size={18} />
+          ) : (
+            <PanelLeftClose size={16} />
+          )}
+        </button>
+      </header>
+      <Destinations />
+      {!collapsed && <Sidebar />}
+      <Utilities />
+      {!collapsed && <ResizeEdge />}
+    </aside>
   );
 }

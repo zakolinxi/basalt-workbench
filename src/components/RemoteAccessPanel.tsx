@@ -12,7 +12,9 @@ import { Badge, Button, Input, Switch } from "./ui";
  */
 export function RemoteAccessPanel() {
   const [status, setStatus] = useState<RemoteStatus | null>(null);
-  const [port, setPort] = useState("7717");
+  const [portDraft, setPortDraft] = useState<string | null>(null);
+  const port = status?.enabled ? String(status.port) : portDraft ?? String(status?.port ?? 7717);
+  const portValid = /^\d+$/.test(port) && Number(port) >= 1024 && Number(port) <= 65535;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [qr, setQr] = useState<string | null>(null);
@@ -20,24 +22,27 @@ export function RemoteAccessPanel() {
   const [copied, setCopied] = useState(false);
   const visible = isDesktop();
   const alive = useRef(true);
+  const revision = useRef(0);
+  const mutating = useRef(false);
 
   const apply = useCallback((next: RemoteStatus) => {
     setStatus(next);
-    setPort(String(next.port));
     setError(next.error);
   }, []);
 
   const refresh = useCallback(async () => {
-    if (!visible) return;
+    if (!visible || mutating.current) return;
+    const rev = ++revision.current;
     try {
       const next = await api.remoteStatus();
-      if (alive.current) apply(next);
+      if (alive.current && revision.current === rev) apply(next);
     } catch (issue) {
-      if (alive.current) setError(errorMessage(issue));
+      if (alive.current && revision.current === rev) setError(errorMessage(issue));
     }
   }, [apply, visible]);
 
   useEffect(() => {
+    if (!visible) return;
     alive.current = true;
     void refresh();
     // Poll so the code expiry and connected client count stay honest.
@@ -46,7 +51,7 @@ export function RemoteAccessPanel() {
       alive.current = false;
       window.clearInterval(timer);
     };
-  }, [refresh]);
+  }, [refresh, visible]);
 
   const pairUrl =
     status && status.code
@@ -72,29 +77,30 @@ export function RemoteAccessPanel() {
   }, [showQr, pairUrl]);
 
   const toggle = async (enabled: boolean) => {
+    if (mutating.current || (enabled && !portValid)) return;
+    ++revision.current;
+    mutating.current = true;
     setBusy(true);
     setError(null);
     try {
-      const nextPort = Number.parseInt(port, 10);
-      const result = await api.remoteSetEnabled(
-        enabled,
-        Number.isFinite(nextPort) ? nextPort : undefined,
-      );
-      apply(result);
+      const next = await api.remoteSetEnabled(enabled, enabled ? Number(port) : undefined);
+      if (alive.current) { apply(next); setPortDraft(null); }
     } catch (issue) {
-      setError(errorMessage(issue));
-    } finally {
-      setBusy(false);
-    }
+      if (alive.current) setError(errorMessage(issue));
+    } finally { mutating.current = false; if (alive.current) setBusy(false); }
   };
 
   const rotate = async () => {
+    if (mutating.current) return;
+    ++revision.current;
+    mutating.current = true;
+    setBusy(true);
     try {
-      apply(await api.remoteRotateCode());
-      setCopied(false);
+      const next = await api.remoteRotateCode();
+      if (alive.current) { apply(next); setCopied(false); }
     } catch (issue) {
-      setError(errorMessage(issue));
-    }
+      if (alive.current) setError(errorMessage(issue));
+    } finally { mutating.current = false; if (alive.current) setBusy(false); }
   };
 
   const copy = async (text: string) => {
@@ -148,7 +154,8 @@ export function RemoteAccessPanel() {
           <div className="control">
             <Switch
               checked={status?.enabled ?? false}
-              disabled={busy || !status}
+              label="允许手机连接本机"
+              disabled={busy || !status || (!status.enabled && !portValid)}
               onChange={(value) => void toggle(value)}
             />
           </div>
@@ -159,7 +166,7 @@ export function RemoteAccessPanel() {
         <div className="setting-row">
           <div className="copy">
             <div className="title">监听端口</div>
-            <div className="desc">默认 7717。修改后需要关闭再打开上面的开关。</div>
+            <div className="desc">网关关闭后可修改，开启时应用。默认 7717。</div>
           </div>
           <div className="control" style={{ display: "flex", gap: 8 }}>
             <Input
@@ -167,11 +174,16 @@ export function RemoteAccessPanel() {
               style={{ width: 110 }}
               value={port}
               inputMode="numeric"
-              onChange={(event) => setPort(event.target.value.replace(/\D/g, "").slice(0, 5))}
+              aria-label="监听端口"
+              aria-invalid={!portValid}
+              disabled={busy || !status || status.enabled}
+              onChange={(event) => setPortDraft(event.target.value.replace(/\D/g, "").slice(0, 5))}
             />
             <Badge tone={running ? "ok" : "info"}>{running ? "LISTENING" : "OFF"}</Badge>
           </div>
         </div>
+
+        {!portValid && <div className="remote-error" role="alert">端口范围为 1024–65535</div>}
 
         {running ? (
           <>

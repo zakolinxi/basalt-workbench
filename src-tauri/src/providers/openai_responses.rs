@@ -96,12 +96,7 @@ impl ChatAdapter for OpenAiResponsesAdapter {
         let builder = with_bearer(request(client, reqwest::Method::GET, &url, rt), rt);
         let response = ensure_ok(builder.send().await?).await?;
         let value: Value = response.json().await?;
-        let items = value
-            .get("data")
-            .and_then(|v| v.as_array())
-            .or_else(|| value.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let items = super::http::catalog_items(&value, "data", true)?;
         let mut models = Vec::new();
         for item in items {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
@@ -128,7 +123,7 @@ impl ChatAdapter for OpenAiResponsesAdapter {
         emit: &UnboundedSender<ProviderEvent>,
         cancel: &CancellationToken,
     ) -> AppResult<()> {
-        let url = rt.endpoint("responses")?;
+        let url = rt.chat_endpoint("openai_responses", &req.model)?;
         let stream = rt.provider.stream;
         let mut body = json!({
             "model": req.model,
@@ -194,9 +189,7 @@ impl ChatAdapter for OpenAiResponsesAdapter {
 
         if !stream {
             let value: Value = response.json().await?;
-            if let Some(error) = value.get("error") {
-                return Err(AppError::Msg(format!("供应商返回错误：{error}")));
-            }
+            super::http::validate_chat_response("openai_responses", &value)?;
             let empty = Vec::new();
             let output = value
                 .get("output")

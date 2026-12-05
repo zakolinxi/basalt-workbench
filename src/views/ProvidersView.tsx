@@ -1,5 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
+  Database,
+  Server,
+  AlertCircle,
   Check,
   ChevronDown,
   Copy,
@@ -15,13 +20,15 @@ import {
 } from "lucide-react";
 import clsx from "clsx";
 import { api, errorMessage } from "../lib/api";
-import { useAppStore } from "../lib/store";
+import { guardViewExit, useAppStore } from "../lib/store";
 import {
   capabilityLabel,
   capabilityStateLabel,
   providerProtocolLabel,
+  relativeTime,
 } from "../lib/format";
-import { normalizeBaseUrl } from "../lib/baseUrl";
+import { routeLabels } from "../lib/modelPicker";
+import { normalizeBaseUrl, suggestChatProtocol } from "../lib/baseUrl";
 import type {
   CapState,
   ModelCapabilities,
@@ -42,6 +49,15 @@ import {
   Switch,
   Textarea,
 } from "../components/ui";
+import { catalogAdvice } from "../lib/providerRegistry";
+import {
+  availableProtocols,
+  openAITransport,
+  reconcilePins,
+} from "../lib/gatewayRouting";
+import { GatewayRouting, RouteEvidence } from "./providers/GatewayRouting";
+import { RegistryList } from "./providers/RegistryList";
+import "./providers/registry.css";
 import { TitlebarDrag } from "../components/WindowControls";
 
 const CHAT_PROTOCOLS = [
@@ -129,18 +145,6 @@ const SOURCE_LABELS: Record<string, string> = {
   manual: "手动",
 };
 
-const COST_TIER_LABELS: Record<string, string> = {
-  low: "低",
-  medium: "中",
-  high: "高",
-};
-
-const SPEED_LABELS: Record<string, string> = {
-  fast: "快",
-  balanced: "均衡",
-  slow: "慢",
-};
-
 function trimNumber(value: number): string {
   return Number(value.toFixed(2)).toString();
 }
@@ -203,6 +207,7 @@ function blankForm(): ProviderInput {
 function formFromProvider(provider: Provider): ProviderInput {
   return {
     id: provider.id,
+    gatewayProtocols: provider.gatewayProtocols ?? [],
     name: provider.name,
     category: provider.category,
     protocol: provider.protocol,
@@ -219,6 +224,33 @@ function formFromProvider(provider: Provider): ProviderInput {
   };
 }
 
+type EditorTab = "connection" | "models" | "advanced";
+type FieldId = "name" | "base" | "headers" | "params" | "timeout";
+class FieldError extends Error {
+  constructor(
+    public field: FieldId,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+function parseObject(
+  text: string,
+  field: "headers" | "params",
+): Record<string, unknown> {
+  try {
+    const v = JSON.parse(text.trim() || "{}");
+    if (v && typeof v === "object" && !Array.isArray(v)) return v;
+  } catch {
+    /* Error is shown by the matching input. */
+  }
+  throw new FieldError(
+    field,
+    field === "headers"
+      ? "请求头必须是有效的 JSON 对象。"
+      : "请求参数必须是有效的 JSON 对象。",
+  );
+}
 export function ProvidersView() {
   const providers = useAppStore((state) => state.providers);
   const refreshProviders = useAppStore((state) => state.refreshProviders);
@@ -241,17 +273,118 @@ export function ProvidersView() {
   const [addingModel, setAddingModel] = useState(false);
   const [baseUrlNote, setBaseUrlNote] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Provider | null>(null);
-  const [endpoints, setEndpoints] = useState<ModelEndpointView[]>([]);
+  const [endpointList, setEndpointList] = useState<{
+    id: string;
+    rows: ModelEndpointView[];
+  } | null>(null);
+  const [endpointRevision, reloadEndpoints] = useState(0);
   const [detectingModel, setDetectingModel] = useState<string | null>(null);
 
+  const setView = useAppStore((s) => s.setView);
+  const [tab, setTab] = useState<EditorTab>("connection");
+  const [pane, setPane] = useState<"library" | "editor">("library");
+  const [discardAction, setDiscardAction] = useState<{
+    run: () => void;
+  } | null>(null);
+  const [fieldError, setFieldError] = useState<{
+    field?: FieldId;
+    message: string;
+  } | null>(null);
+  const [focusField, setFocusField] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (focusField) {
+      document.getElementById(focusField)?.focus();
+      setFocusField(null);
+    }
+  }, [focusField, tab]);
+  const [copying, setCopying] = useState(false);
+  const baseline = useRef<ProviderInput | null>(null);
+  const epoch = useRef(0);
+  const pending = useRef(false);
+  const detail = useRef<HTMLDivElement>(null);
+  const listFocus = useRef<HTMLDivElement>(null);
+  const nextPaneFocus = useRef<"library" | "editor" | null>(null);
+  useLayoutEffect(() => {
+    if (!nextPaneFocus.current) return;
+    if (nextPaneFocus.current === "library")
+      (
+        listFocus.current?.querySelector<HTMLElement>(
+          '[aria-current="page"]',
+        ) ?? listFocus.current?.querySelector<HTMLElement>("input")
+      )?.focus({ preventScroll: true });
+    else
+      detail.current
+        ?.querySelector<HTMLElement>("[data-pr-heading]")
+        ?.focus({ preventScroll: true });
+    nextPaneFocus.current = null;
+  }, [selectedId, pane]);
+  useEffect(
+    () => () => {
+      epoch.current++;
+    },
+    [],
+  );
+  const busy = saving || testing || copying;
+  const unfinishedModel =
+    addingModel &&
+    !!(
+      modelDraft.id.trim() ||
+      modelDraft.name.trim() ||
+      modelDraft.context.trim()
+    );
+  const dirty =
+    !!form &&
+    (JSON.stringify(form) !== JSON.stringify(baseline.current) ||
+      !!apiKey ||
+      clearKey ||
+      headersText !==
+        JSON.stringify(baseline.current?.headers ?? {}, null, 2) ||
+      paramsText !== JSON.stringify(baseline.current?.params ?? {}, null, 2));
+  const navigate = (run: () => void) => {
+    if (pending.current && !testing) {
+      notify("info", "请等待当前操作完成");
+      return;
+    }
+    if (dirty || unfinishedModel) setDiscardAction({ run });
+    else run();
+  };
+  useLayoutEffect(
+    () => guardViewExit("providers", navigate),
+    [dirty, addingModel, modelDraft, testing],
+  );
+  const resetScope = () => {
+    epoch.current++;
+    pending.current = false;
+    setSaving(false);
+    setTesting(false);
+    setCopying(false);
+    setFieldError(null);
+    setDetectingModel(null);
+    setTab("connection");
+  };
+  useEffect(() => {
+    if (detail.current) detail.current.scrollTop = 0;
+  }, [selectedId, tab]);
+  const showFieldError = (error: unknown) => {
+    if (error instanceof FieldError) {
+      const { field, message } = error;
+      setTab(
+        field === "params" || field === "headers" ? "advanced" : "connection",
+      );
+      setFieldError({ field, message });
+      setFocusField(`pr-${field}`);
+    } else setFieldError({ message: errorMessage(error) });
+  };
   const selected = providers.find((item) => item.id === selectedId) ?? null;
-  const templates = providers.filter((provider) => provider.isTemplate);
   const configured = providers.filter((provider) => !provider.isTemplate);
   const endpointByModel = new Map(
-    endpoints.map((endpoint) => [endpoint.model, endpoint]),
+    (endpointList?.id === form?.id ? (endpointList?.rows ?? []) : []).map(
+      (endpoint) => [endpoint.model, endpoint],
+    ),
   );
 
   const loadProvider = (provider: Provider) => {
+    resetScope();
     setSelectedId(provider.id);
     setTestResult(null);
     setApiKey("");
@@ -261,10 +394,12 @@ export function ProvidersView() {
     setBaseUrlNote(null);
     setModelDraft({ id: "", name: "", context: "" });
     if (provider.isTemplate) {
+      baseline.current = null;
       setForm(null);
       return;
     }
     const next = formFromProvider(provider);
+    baseline.current = next;
     setForm(next);
     setHeadersText(JSON.stringify(provider.headers ?? {}, null, 2));
     setParamsText(JSON.stringify(provider.params ?? {}, null, 2));
@@ -273,52 +408,61 @@ export function ProvidersView() {
   useEffect(() => {
     if (selectedId) return;
     const preferred =
-      configured.find((provider) => provider.enabled) ?? configured[0] ?? null;
+      configured.find((provider) => provider.enabled) ??
+      configured[0] ??
+      providers.find((p) => p.isTemplate) ??
+      null;
     if (preferred) loadProvider(preferred);
   }, [configured, selectedId]);
 
-  const loadEndpoints = async (providerId: string) => {
-    try {
-      setEndpoints(await api.providerEndpoints(providerId));
-    } catch {
-      setEndpoints([]);
-    }
-  };
-
   useEffect(() => {
-    if (!form?.id) {
-      setEndpoints([]);
-      return;
+    const id = form?.id;
+    let active = true;
+    setEndpointList(null);
+    if (id && form.category === "chat") {
+      void api
+        .providerEndpoints(id)
+        .then((rows) => {
+          if (active) setEndpointList({ id, rows });
+        })
+        .catch(() => {
+          /* The configuration is still editable offline. */
+        });
     }
-    void loadEndpoints(form.id);
-  }, [form?.id]);
+    return () => {
+      active = false;
+    };
+  }, [form?.id, form?.category, endpointRevision]);
 
   const detectEndpoint = async (modelId: string) => {
-    if (!form?.id) return;
-    setDetectingModel(modelId);
+    if (!form?.id || busy || detectingModel) return;
+    const token = epoch.current;
+    setDetectingModel(JSON.stringify([form.id, modelId]));
     try {
       const endpoint = await api.providerDetectModel(form.id, modelId);
-      setEndpoints((current) => [
-        ...current.filter((item) => item.model !== endpoint.model),
-        endpoint,
-      ]);
+      if (token !== epoch.current) return;
+      reloadEndpoints((n) => n + 1);
       notify(
         "success",
         "接口检测完成",
         `${providerProtocolLabel(endpoint.protocol)}${
-          endpoint.latencyMs ? ` · ${endpoint.latencyMs}ms` : ""
+          endpoint.latencyMs != null ? ` · ${endpoint.latencyMs}ms` : ""
         }`,
       );
     } catch (error) {
-      notify("error", "接口检测失败", errorMessage(error));
+      if (token === epoch.current)
+        notify("error", "接口检测失败", errorMessage(error));
     } finally {
-      setDetectingModel(null);
+      if (token === epoch.current) setDetectingModel(null);
     }
   };
 
   const startNew = () => {
+    resetScope();
+    setPane("editor");
     setSelectedId("new");
-    setForm(blankForm());
+    baseline.current = blankForm();
+    setForm(baseline.current);
     setHeadersText("{}");
     setParamsText("{}");
     setApiKey("");
@@ -330,56 +474,85 @@ export function ProvidersView() {
     setModelDraft({ id: "", name: "", context: "" });
   };
 
+  const requestNew = () => {
+    if (selectedId === "new") {
+      setPane("editor");
+      setFocusField("pr-name");
+    } else
+      navigate(() => {
+        startNew();
+        setFocusField("pr-name");
+      });
+  };
+
   const duplicate = async (provider: Provider) => {
+    if (pending.current) return;
+    pending.current = true;
+    setCopying(true);
+    const token = epoch.current;
     try {
       const copy = await api.providerDuplicate(provider.id);
       await refreshProviders();
-      setSelectedId(copy.id);
-      const next = formFromProvider(copy);
-      setForm(next);
-      setHeadersText(JSON.stringify(copy.headers ?? {}, null, 2));
-      setParamsText(JSON.stringify(copy.params ?? {}, null, 2));
-      setApiKey("");
-      setClearKey(false);
-      setTestResult(null);
-      setExpandedModel(null);
-      setAddingModel(false);
-      setBaseUrlNote(null);
-      setModelDraft({ id: "", name: "", context: "" });
+      if (token !== epoch.current) return;
+      loadProvider(copy);
+      setPane("editor");
+      setFocusField("pr-name");
       notify(
         "success",
         provider.isTemplate ? "已创建供应商" : "已创建供应商副本",
         copy.name,
       );
     } catch (error) {
-      notify("error", "复制供应商失败", errorMessage(error));
+      if (token === epoch.current)
+        notify("error", "复制供应商失败", errorMessage(error));
+    } finally {
+      if (token === epoch.current) {
+        pending.current = false;
+        setCopying(false);
+      }
     }
   };
 
   const buildInput = (): ProviderInput => {
     if (!form) throw new Error("没有可保存的配置");
-    let headers: Record<string, unknown>;
-    let params: Record<string, unknown>;
-    try {
-      headers = headersText.trim() ? JSON.parse(headersText) : {};
-      params = paramsText.trim() ? JSON.parse(paramsText) : {};
-    } catch {
-      throw new Error("自定义请求头或参数不是有效的 JSON");
+    if (!form.name.trim() || Array.from(form.name.trim()).length > 120)
+      throw new FieldError("name", "请输入 1–120 个字符的供应商名称。");
+    if (form.baseUrl.trim()) {
+      try {
+        const u = new URL(normalizeBaseUrl(form.baseUrl, form.protocol));
+        if (
+          !["http:", "https:"].includes(u.protocol) ||
+          !u.hostname ||
+          u.username ||
+          u.password
+        )
+          throw new Error();
+      } catch {
+        throw new FieldError(
+          "base",
+          "请输入有效的 HTTP(S) 地址，不要包含用户名或密码。",
+        );
+      }
     }
     if (
-      typeof headers !== "object" ||
-      Array.isArray(headers) ||
-      headers === null
-    ) {
-      throw new Error("自定义请求头必须是 JSON 对象");
-    }
+      !Number.isInteger(form.timeoutSecs) ||
+      form.timeoutSecs < 5 ||
+      form.timeoutSecs > 600
+    )
+      throw new FieldError("timeout", "超时时间须为 5–600 秒。");
     if (
-      typeof params !== "object" ||
-      Array.isArray(params) ||
-      params === null
+      protocolSuggestion &&
+      /\/(chat\/completions|responses|messages|api\/chat|[^/]+:generateContent|[^/]+:streamGenerateContent)\/?(?:[?#].*)?$/i.test(
+        form.baseUrl,
+      )
     ) {
-      throw new Error("自定义参数必须是 JSON 对象");
+      throw new FieldError(
+        "base",
+        "完整端点与当前协议不匹配。请采用建议协议，或仅填写该协议的 Base URL。",
+      );
     }
+    const headers = parseObject(headersText, "headers"),
+      params = parseObject(paramsText, "params");
     const modelIds = new Set(form.models.map((model) => model.id));
     const defaultChatModel =
       form.defaultChatModel && modelIds.has(form.defaultChatModel)
@@ -408,71 +581,96 @@ export function ProvidersView() {
     };
   };
 
-  const save = async (silent = false): Promise<Provider | null> => {
-    if (!form) return null;
+  const save = async () => {
+    if (!form || pending.current || detectingModel) return;
+    if (unfinishedModel) {
+      setTab("models");
+      setFieldError({ message: "请先添加模型或取消编辑。" });
+      return;
+    }
+    setFieldError(null);
+    let input: ProviderInput;
+    try {
+      input = buildInput();
+    } catch (e) {
+      showFieldError(e);
+      return;
+    }
+    const token = epoch.current;
+    pending.current = true;
     setSaving(true);
     try {
-      const input = buildInput();
-      if (!input.name) throw new Error("供应商名称不能为空");
       const saved = form.id
         ? await api.providerUpdate(input)
         : await api.providerCreate(input);
       await refreshProviders();
+      if (token !== epoch.current) return;
       const next = formFromProvider(saved);
+      baseline.current = next;
       setForm(next);
       setSelectedId(saved.id);
       setApiKey("");
       setClearKey(false);
-      setBaseUrlNote(null);
       setHeadersText(JSON.stringify(saved.headers ?? {}, null, 2));
       setParamsText(JSON.stringify(saved.params ?? {}, null, 2));
-      void loadEndpoints(saved.id);
-      if (!silent) notify("success", "供应商配置已保存", saved.name);
-      return saved;
-    } catch (error) {
-      notify("error", "保存供应商失败", errorMessage(error));
-      return null;
+      setBaseUrlNote(null);
+      setTestResult(null);
+      reloadEndpoints((n) => n + 1);
+      if (
+        input.gatewayProtocols?.length &&
+        !Array.isArray(saved.gatewayProtocols)
+      )
+        notify("warning", "此桌面版本未保存网关协议，请先更新电脑端。");
+      else notify("success", "供应商配置已保存", saved.name);
+    } catch (e) {
+      if (token === epoch.current) showFieldError(e);
     } finally {
-      setSaving(false);
+      if (token === epoch.current) {
+        pending.current = false;
+        setSaving(false);
+      }
     }
   };
-
   const testConnection = async () => {
-    const saved = await save(true);
-    if (!saved) return;
+    if (!form?.id || dirty || pending.current || detectingModel) return;
+    if (!form.baseUrl.trim()) {
+      showFieldError(
+        new FieldError("base", "请先填写并保存 Base URL，再读取目录。"),
+      );
+      return;
+    }
+    const token = epoch.current;
+    pending.current = true;
     setTesting(true);
     setTestResult(null);
+    setFieldError(null);
     try {
-      const result = await api.providerTest(saved.id);
-      setTestResult(result);
-      if (result.models) {
-        setForm((current) =>
-          current ? { ...current, models: result.models! } : current,
-        );
+      const result = await api.providerTest(form.id);
+      await refreshProviders();
+      if (token !== epoch.current) return;
+      if (result.ok && Array.isArray(result.models)) {
+        const next = { ...form, models: result.models };
+        baseline.current = next;
+        setForm(next);
         setExpandedModel(null);
-        setAddingModel(false);
-        await refreshProviders();
-        void loadEndpoints(saved.id);
+        reloadEndpoints((n) => n + 1);
       }
-      notify(
-        result.ok ? "success" : "error",
-        result.ok ? "连接测试成功" : "连接测试失败",
-        result.message,
-      );
-    } catch (error) {
-      setTestResult({
-        ok: false,
-        message: errorMessage(error),
-        latencyMs: 0,
-      });
-      notify("error", "连接测试失败", errorMessage(error));
+      setTestResult(result);
+    } catch {
+      if (token === epoch.current)
+        setTestResult({ ok: false, message: "无法读取模型目录", latencyMs: 0 });
     } finally {
-      setTesting(false);
+      if (token === epoch.current) {
+        pending.current = false;
+        setTesting(false);
+      }
     }
   };
 
-  const updateForm = (patch: Partial<ProviderInput>) =>
+  const updateForm = (patch: Partial<ProviderInput>) => {
+    setFieldError(null);
     setForm((current) => (current ? { ...current, ...patch } : current));
+  };
 
   const updateModel = (index: number, patch: Partial<ProviderModel>) => {
     setForm((current) => {
@@ -598,6 +796,7 @@ export function ProvidersView() {
 
   const commitBaseUrl = () => {
     if (!form) return;
+    if (protocolSuggestion) return; // Keep a pasted endpoint intact until the user chooses.
     const normalized = normalizeBaseUrl(form.baseUrl, form.protocol);
     if (normalized === form.baseUrl) {
       setBaseUrlNote(null);
@@ -631,570 +830,880 @@ export function ProvidersView() {
     );
   };
 
+  const protocolSuggestion =
+    form?.category === "chat"
+      ? suggestChatProtocol(form.baseUrl, form.protocol)
+      : null;
+  const configSaved =
+    !!selected &&
+    !!form?.id &&
+    selected.id === form.id &&
+    selected.enabled &&
+    form.enabled &&
+    selected.category === form.category &&
+    selected.protocol === form.protocol &&
+    selected.baseUrl === form.baseUrl &&
+    JSON.stringify(selected.gatewayProtocols ?? []) ===
+      JSON.stringify(form.gatewayProtocols ?? []) &&
+    !apiKey.trim() &&
+    !clearKey &&
+    headersText.trim() === JSON.stringify(selected.headers ?? {}, null, 2) &&
+    paramsText.trim() === JSON.stringify(selected.params ?? {}, null, 2);
+  const changeProtocol = (protocol: string) => {
+    if (!form || protocol === form.protocol) return;
+    const gatewayProtocols =
+      openAITransport(protocol) && form.gatewayProtocols?.length
+        ? [...new Set([...form.gatewayProtocols, protocol])]
+        : [];
+    const baseUrl = normalizeBaseUrl(form.baseUrl, protocol);
+    updateForm({
+      protocol,
+      baseUrl,
+      gatewayProtocols,
+      models: reconcilePins(form.models, protocol, gatewayProtocols),
+    });
+    setBaseUrlNote(baseUrl !== form.baseUrl ? `已自动补全为 ${baseUrl}` : null);
+  };
   const protocolOptions =
     form?.category === "image" ? IMAGE_PROTOCOLS : CHAT_PROTOCOLS;
 
   return (
-    <div className="view">
+    <div className="view pr-view" data-pane={pane}>
       <div className="page">
         <header className="page-head">
           <div>
-            <div className="page-kicker">PROVIDER REGISTRY</div>
+            <div className="pr-heading-icon">
+              <Server size={18} />
+            </div>
             <h1 className="page-title">供应商与模型</h1>
             <div className="page-sub">
-              多协议适配 · 模型能力矩阵 · 密钥存于 Windows 凭据管理器
+              管理连接、读取模型目录并配置模型能力。
             </div>
           </div>
           <TitlebarDrag />
           <div className="page-head-actions">
             <Button
+              disabled={busy}
               onClick={() => {
                 void refreshProviders();
-                if (form?.id) void loadEndpoints(form.id);
+                reloadEndpoints((n) => n + 1);
               }}
             >
               <RefreshCw size={12} /> 刷新
             </Button>
-            <Button variant="primary" onClick={startNew}>
+            <Button
+              variant="default"
+              disabled={saving || copying}
+              onClick={requestNew}
+            >
               <Plus size={12} /> 新增供应商
             </Button>
           </div>
         </header>
         <div className="page-body">
           <div className="providers-layout">
-            <div className="provider-list">
-              <div className="provider-list-section">
-                <div className="provider-list-heading">我的供应商</div>
-                {configured.length === 0 ? (
-                  <div className="sidebar-empty">还没有配置供应商，请从模板开始。</div>
-                ) : null}
-                {configured.map((provider) => (
-                  <div
-                    key={provider.id}
-                    className={clsx(
-                      "provider-item",
-                      provider.id === selectedId && "active",
-                    )}
-                    onClick={() => loadProvider(provider)}
-                  >
-                    <span className={clsx("dot", provider.enabled && "on")} />
-                    <span className="meta">
-                      <span className="name">{provider.name}</span>
-                      <span className="detail">
-                        {providerProtocolLabel(provider.protocol)}
-                        <span>·</span>
-                        {provider.models.length} models
-                        {provider.lastStatus === "ok" ? (
-                          <span style={{ color: "var(--ok)" }}>OK</span>
-                        ) : provider.lastStatus === "error" ? (
-                          <span style={{ color: "var(--err)" }}>ERR</span>
-                        ) : null}
-                      </span>
-                    </span>
-                  </div>
-                ))}
-              </div>
-              <div className="provider-list-section">
-                <div className="provider-list-heading">
-                  模板
-                  <span style={{ marginLeft: "auto" }}>{templates.length}</span>
-                </div>
-                {templates.map((template) => (
-                  <div
-                    key={template.id}
-                    className={clsx(
-                      "provider-item",
-                      template.id === selectedId && "active",
-                    )}
-                    onClick={() => loadProvider(template)}
-                  >
-                    <span className="dot" />
-                    <span className="meta">
-                      <span className="name" data-i18n-opt-in="true">
-                        {template.name}
-                      </span>
-                      <span className="detail">
-                        {providerProtocolLabel(template.protocol)}
-                      </span>
-                    </span>
-                    <button
-                      className="btn xs"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void duplicate(template);
-                      }}
-                    >
-                      使用
-                    </button>
-                  </div>
-                ))}
-              </div>
+            <div ref={listFocus} className="pr-library-wrap">
+              <RegistryList
+                providers={providers}
+                selectedId={selectedId}
+                onNew={requestNew}
+                onOpen={(provider) => {
+                  const open = () => {
+                    nextPaneFocus.current = "editor";
+                    setPane("editor");
+                  };
+                  if (provider.id === selectedId) {
+                    open();
+                    return;
+                  }
+                  navigate(() => {
+                    loadProvider(provider);
+                    open();
+                  });
+                }}
+              />
             </div>
-
-            <div className="provider-detail">
-              {!form && selected?.isTemplate ? (
-                <TemplatePanel
-                  provider={selected}
-                  onUse={() => void duplicate(selected)}
-                />
-              ) : !form ? (
-                <div className="provider-empty">
-                  <Wifi size={22} />
-                  <div>选择左侧供应商，或新增一个供应商配置。</div>
-                  <Button variant="primary" onClick={startNew}>
-                    <Plus size={12} /> 新增供应商
-                  </Button>
-                </div>
-              ) : (
-                <div className="provider-form">
-                  <div className="form-actions">
-                    <div>
-                      <div className="section-label">
-                        {form.id ? "EDIT PROVIDER" : "NEW PROVIDER"}
-                      </div>
-                      <div style={{ fontSize: 15, fontWeight: 600, marginTop: 2 }}>
-                        {form.name || "未命名供应商"}
-                      </div>
-                    </div>
-                    <span className="spacer" />
+            <div className="pr-inspector">
+              <div className="pr-mobile-nav">
+                <button
+                  onClick={() => {
+                    nextPaneFocus.current = "library";
+                    setPane("library");
+                  }}
+                >
+                  <ArrowLeft size={15} />
+                  供应商列表
+                </button>
+              </div>
+              <div className="provider-detail" ref={detail}>
+                {!form && selected?.isTemplate ? (
+                  <TemplatePanel
+                    provider={selected}
+                    busy={copying}
+                    onUse={() => void duplicate(selected)}
+                  />
+                ) : !form ? (
+                  <div className="provider-empty">
+                    <Wifi size={22} />
+                    <div>从模板开始，或手动配置连接。</div>
                     <Button
-                      onClick={() => void testConnection()}
-                      loading={testing}
-                      disabled={saving}
+                      variant="default"
+                      disabled={saving || copying}
+                      onClick={requestNew}
                     >
-                      <Wifi size={12} /> 测试连接 / 拉取模型
+                      <Plus size={12} /> 新增供应商
                     </Button>
-                    <Button
-                      variant="primary"
-                      onClick={() => void save()}
-                      loading={saving}
-                    >
-                      <Save size={12} /> 保存
-                    </Button>
-                    {form.id ? (
-                      <>
-                        <Button onClick={() => {
-                          const provider = providers.find((p) => p.id === form.id);
-                          if (provider) void duplicate(provider);
-                        }}>
-                          <Copy size={12} /> 复制
-                        </Button>
-                        {!form.id.startsWith("builtin-") ? (
-                          <Button
-                            variant="danger"
-                            onClick={() => {
-                              const provider = providers.find((p) => p.id === form.id);
-                              if (provider) setDeleteTarget(provider);
-                            }}
-                          >
-                            <Trash2 size={12} /> 删除
-                          </Button>
-                        ) : null}
-                      </>
-                    ) : null}
                   </div>
-
-                  {testResult ? (
-                    <div className={clsx("test-result", testResult.ok ? "ok" : "err")}>
-                      <Wifi size={13} style={{ marginTop: 1 }} />
-                      <div>
-                        {testResult.ok ? "连接成功" : "连接失败"} ·{" "}
-                        {testResult.latencyMs}ms
-                        <div style={{ marginTop: 2 }}>{testResult.message}</div>
+                ) : (
+                  <div className="provider-form pr-form" data-tab={tab}>
+                    <div className="pr-inspector-head">
+                      <span className="pr-service-icon large">
+                        <Server size={21} />
+                      </span>
+                      <div className="pr-identity">
+                        <small>{providerProtocolLabel(form.protocol)}</small>
+                        <h2 data-pr-heading tabIndex={-1}>
+                          {form.name || "未命名供应商"}
+                        </h2>
                       </div>
+                      {form.id && (
+                        <details className="pr-more">
+                          <summary>更多操作</summary>
+                          <div>
+                            <Button
+                              disabled={busy}
+                              onClick={() => {
+                                const provider = providers.find(
+                                  (p) => p.id === form.id,
+                                );
+                                if (provider)
+                                  navigate(() => void duplicate(provider));
+                              }}
+                            >
+                              <Copy size={12} /> 复制
+                            </Button>
+                            {!form.id.startsWith("builtin-") ? (
+                              <Button
+                                disabled={busy}
+                                variant="danger"
+                                onClick={() => {
+                                  const provider = providers.find(
+                                    (p) => p.id === form.id,
+                                  );
+                                  if (provider) setDeleteTarget(provider);
+                                }}
+                              >
+                                <Trash2 size={12} /> 删除
+                              </Button>
+                            ) : null}
+                          </div>
+                        </details>
+                      )}
                     </div>
-                  ) : null}
-
-                  <section className="form-section">
-                    <div className="form-section-head">基础配置</div>
-                    <div className="form-section-body">
-                      <div className="form-grid">
-                        <Field label="显示名称">
-                          <Input
-                            value={form.name}
-                            onChange={(event) =>
-                              updateForm({ name: event.target.value })
-                            }
-                            placeholder="例如：OpenAI 主账号"
-                          />
-                        </Field>
-                        <Field label="供应商类型">
-                          <Select
-                            value={form.category}
-                            onChange={(event) => {
-                              const category = event.target.value as "chat" | "image";
-                              const protocol =
-                                category === "image" ? "openai_images" : "openai_chat";
-                              updateForm({
-                                category,
-                                protocol,
-                                baseUrl: normalizeBaseUrl(form.baseUrl, protocol),
-                                defaultChatModel: null,
-                                defaultVisionModel: null,
-                                defaultImageModel: null,
-                              });
-                              setBaseUrlNote(null);
-                            }}
-                          >
-                            <option value="chat">对话 / Agent</option>
-                            <option value="image">图像生成</option>
-                          </Select>
-                        </Field>
-                        <Field label="协议">
-                          <Select
-                            value={form.protocol}
-                            onChange={(event) => {
-                              const protocol = event.target.value;
-                              const baseUrl = normalizeBaseUrl(
-                                form.baseUrl,
-                                protocol,
-                              );
-                              updateForm({ protocol, baseUrl });
-                              setBaseUrlNote(
-                                baseUrl && baseUrl !== form.baseUrl
-                                  ? `已自动补全为 ${baseUrl}`
-                                  : null,
-                              );
-                            }}
-                          >
-                            {protocolOptions.map((protocol) => (
-                              <option value={protocol} key={protocol}>
-                                {providerProtocolLabel(protocol)}
-                              </option>
-                            ))}
-                          </Select>
-                        </Field>
-                        <Field
-                          label="API Base URL"
-                          hint={
-                            baseUrlNote ? (
-                              <span className="base-url-note">{baseUrlNote}</span>
-                            ) : (
-                              "只填域名即可自动补全 /v1；Gemini 补 /v1beta，Ollama 保留根地址。"
-                            )
-                          }
+                    <div
+                      className="pr-editor-nav"
+                      role="group"
+                      aria-label="配置分区"
+                    >
+                      {(
+                        [
+                          ["connection", "连接配置"],
+                          ["models", "模型与能力"],
+                          ["advanced", "高级参数"],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <button
+                          type="button"
+                          key={k}
+                          aria-pressed={tab === k}
+                          onClick={() => setTab(k)}
                         >
-                          <Input
-                            className="mono"
-                            value={form.baseUrl}
-                            onChange={(event) => {
-                              setBaseUrlNote(null);
-                              updateForm({ baseUrl: event.target.value });
-                            }}
-                            onBlur={commitBaseUrl}
-                            placeholder={
-                              form.protocol === "ollama"
-                                ? "http://127.0.0.1:11434"
-                                : form.protocol === "gemini" ||
-                                    form.protocol === "gemini_images"
-                                  ? "https://generativelanguage.googleapis.com"
-                                  : "https://api.deepseek.com"
+                          {label}
+                          {k === "models" && (
+                            <small>{form.models.length}</small>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                    <fieldset
+                      disabled={busy}
+                      className="pr-fields"
+                      onChangeCapture={() => setFieldError(null)}
+                    >
+                      <section
+                        className="form-section"
+                        hidden={tab !== "connection"}
+                      >
+                        <div className="form-section-head">基础配置</div>
+                        <div className="form-section-body">
+                          <div className="form-grid">
+                            <Field label="显示名称">
+                              <Input
+                                id="pr-name"
+                                aria-invalid={fieldError?.field === "name"}
+                                aria-describedby={
+                                  fieldError?.field === "name"
+                                    ? "pr-error"
+                                    : undefined
+                                }
+                                value={form.name}
+                                onChange={(event) =>
+                                  updateForm({ name: event.target.value })
+                                }
+                                placeholder="例如：OpenAI 主账号"
+                              />
+                            </Field>
+                            <Field label="供应商类型">
+                              <Select
+                                value={form.category}
+                                onChange={(event) => {
+                                  const category = event.target.value as
+                                    | "chat"
+                                    | "image";
+                                  if (category === form.category) return;
+                                  const protocol =
+                                    category === "image"
+                                      ? "openai_images"
+                                      : "openai_chat";
+                                  updateForm({
+                                    category,
+                                    gatewayProtocols: [],
+                                    models: form.models.map((m) => ({
+                                      ...m,
+                                      protocolOverride: null,
+                                    })),
+                                    protocol,
+                                    baseUrl: normalizeBaseUrl(
+                                      form.baseUrl,
+                                      protocol,
+                                    ),
+                                    defaultChatModel: null,
+                                    defaultVisionModel: null,
+                                    defaultImageModel: null,
+                                  });
+                                  setBaseUrlNote(null);
+                                }}
+                              >
+                                <option value="chat">对话 / Agent</option>
+                                <option value="image">图像生成</option>
+                              </Select>
+                            </Field>
+                            <Field label="协议">
+                              <Select
+                                value={form.protocol}
+                                onChange={(event) =>
+                                  changeProtocol(event.target.value)
+                                }
+                              >
+                                {protocolOptions.map((protocol) => (
+                                  <option value={protocol} key={protocol}>
+                                    {providerProtocolLabel(protocol)}
+                                  </option>
+                                ))}
+                              </Select>
+                            </Field>
+                            <Field
+                              label="API Base URL"
+                              hint={
+                                protocolSuggestion ? (
+                                  <button
+                                    type="button"
+                                    className="protocol-suggestion"
+                                    onClick={() =>
+                                      changeProtocol(protocolSuggestion)
+                                    }
+                                  >
+                                    地址匹配{" "}
+                                    {providerProtocolLabel(protocolSuggestion)}{" "}
+                                    · 采用建议
+                                  </button>
+                                ) : baseUrlNote ? (
+                                  <span className="base-url-note">
+                                    {baseUrlNote}
+                                  </span>
+                                ) : (
+                                  "只填域名即可自动补全 /v1；Gemini 补 /v1beta，Ollama 保留根地址。"
+                                )
+                              }
+                            >
+                              <Input
+                                className="mono"
+                                id="pr-base"
+                                aria-invalid={fieldError?.field === "base"}
+                                aria-describedby={
+                                  fieldError?.field === "base"
+                                    ? "pr-error"
+                                    : undefined
+                                }
+                                value={form.baseUrl}
+                                onChange={(event) => {
+                                  setBaseUrlNote(null);
+                                  updateForm({ baseUrl: event.target.value });
+                                }}
+                                onBlur={commitBaseUrl}
+                                placeholder={
+                                  form.protocol === "ollama"
+                                    ? "http://127.0.0.1:11434"
+                                    : form.protocol === "gemini" ||
+                                        form.protocol === "gemini_images"
+                                      ? "https://generativelanguage.googleapis.com"
+                                      : "https://api.deepseek.com"
+                                }
+                              />
+                            </Field>
+                            <Field label="超时（秒）">
+                              <Input
+                                type="number"
+                                min={5}
+                                max={600}
+                                id="pr-timeout"
+                                aria-invalid={fieldError?.field === "timeout"}
+                                aria-describedby={
+                                  fieldError?.field === "timeout"
+                                    ? "pr-error"
+                                    : undefined
+                                }
+                                value={
+                                  Number.isFinite(form.timeoutSecs)
+                                    ? form.timeoutSecs
+                                    : ""
+                                }
+                                onChange={(event) =>
+                                  updateForm({
+                                    timeoutSecs:
+                                      event.currentTarget.valueAsNumber,
+                                  })
+                                }
+                              />
+                            </Field>
+                            <Field label="状态">
+                              <div className="row" style={{ height: 30 }}>
+                                <Switch
+                                  label="启用供应商"
+                                  checked={form.enabled}
+                                  onChange={(enabled) =>
+                                    updateForm({ enabled })
+                                  }
+                                />
+                                <span
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--fg-2)",
+                                  }}
+                                >
+                                  {form.enabled ? "已启用" : "已禁用"}
+                                </span>
+                              </div>
+                            </Field>
+                            {form.category === "chat" ? (
+                              <Field
+                                label="流式输出"
+                                hint="关闭后适配器会将完整响应转换为单次输出。"
+                              >
+                                <div className="row" style={{ height: 30 }}>
+                                  <Switch
+                                    label="流式输出"
+                                    checked={form.stream}
+                                    onChange={(stream) =>
+                                      updateForm({ stream })
+                                    }
+                                  />
+                                  <span
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--fg-2)",
+                                    }}
+                                  >
+                                    {form.stream ? "开启" : "关闭"}
+                                  </span>
+                                </div>
+                              </Field>
+                            ) : null}
+                          </div>
+                        </div>
+                      </section>
+
+                      {tab === "connection" &&
+                        form.category === "chat" &&
+                        openAITransport(form.protocol) &&
+                        (!form.id ||
+                          Array.isArray(selected?.gatewayProtocols)) && (
+                          <GatewayRouting
+                            key={form.id ?? "new"}
+                            configured={form.protocol}
+                            declared={form.gatewayProtocols ?? []}
+                            providerId={form.id}
+                            saved={!!form.id && !dirty}
+                            initialModel={
+                              form.defaultChatModel || form.models[0]?.id || ""
                             }
-                          />
-                        </Field>
-                        <Field label="超时（秒）">
-                          <Input
-                            type="number"
-                            min={5}
-                            max={600}
-                            value={form.timeoutSecs}
-                            onChange={(event) =>
+                            onChange={(gatewayProtocols) =>
                               updateForm({
-                                timeoutSecs: Number(event.target.value) || 120,
+                                gatewayProtocols,
+                                models: reconcilePins(
+                                  form.models,
+                                  form.protocol,
+                                  gatewayProtocols,
+                                ),
                               })
                             }
                           />
-                        </Field>
-                        <Field label="状态">
-                          <div className="row" style={{ height: 30 }}>
-                            <Switch
-                              checked={form.enabled}
-                              onChange={(enabled) => updateForm({ enabled })}
-                            />
-                            <span style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
-                              {form.enabled ? "已启用" : "已禁用"}
-                            </span>
-                          </div>
-                        </Field>
-                        {form.category === "chat" ? (
+                        )}
+                      <section
+                        className="form-section"
+                        hidden={tab !== "connection"}
+                      >
+                        <div className="form-section-head">
+                          认证
+                          {selected?.hasKey ? (
+                            <Badge tone="ok">KEY 已保存</Badge>
+                          ) : (
+                            <Badge>
+                              {form.protocol === "ollama"
+                                ? "本地服务"
+                                : "未设置密钥"}
+                            </Badge>
+                          )}
+                          <span className="right">
+                            <ShieldCheck size={12} />
+                          </span>
+                        </div>
+                        <div className="form-section-body">
                           <Field
-                            label="流式输出"
-                            hint="关闭后适配器会将完整响应转换为单次输出。"
+                            label={
+                              form.protocol === "gemini" ||
+                              form.protocol === "gemini_images"
+                                ? "Gemini API Key"
+                                : "API Key"
+                            }
+                            hint="密钥保存到 Windows 凭据管理器（com.basalt.workbench），不会写入 SQLite 或普通日志。留空表示保持现有密钥。"
                           >
-                            <div className="row" style={{ height: 30 }}>
-                              <Switch
-                                checked={form.stream}
-                                onChange={(stream) => updateForm({ stream })}
+                            <div className="row">
+                              <Input
+                                id="pr-key"
+                                aria-label="API Key"
+                                type="password"
+                                className="mono"
+                                value={apiKey}
+                                disabled={clearKey}
+                                onChange={(event) =>
+                                  setApiKey(event.target.value)
+                                }
+                                placeholder={
+                                  selected?.hasKey
+                                    ? "已保存密钥，输入新值可替换"
+                                    : "粘贴 API Key"
+                                }
+                                autoComplete="off"
                               />
-                              <span style={{ fontSize: 11.5, color: "var(--fg-2)" }}>
-                                {form.stream ? "开启" : "关闭"}
-                              </span>
+                              <KeyRound
+                                size={14}
+                                style={{ color: "var(--fg-3)" }}
+                              />
                             </div>
                           </Field>
-                        ) : null}
-                      </div>
-                    </div>
-                  </section>
+                          {selected?.hasKey ? (
+                            <label className="checkbox">
+                              <input
+                                type="checkbox"
+                                checked={clearKey}
+                                onChange={(event) =>
+                                  setClearKey(event.target.checked)
+                                }
+                              />
+                              保存时清除已存储的 API Key
+                            </label>
+                          ) : null}
+                        </div>
+                      </section>
 
-                  <section className="form-section">
-                    <div className="form-section-head">
-                      认证
-                      {selected?.hasKey ? (
-                        <Badge tone="ok">KEY 已保存</Badge>
-                      ) : (
-                        <Badge>未设置密钥</Badge>
-                      )}
-                      <span className="right">
-                        <ShieldCheck size={12} />
-                      </span>
-                    </div>
-                    <div className="form-section-body">
-                      <Field
-                        label={form.protocol === "gemini" || form.protocol === "gemini_images" ? "Gemini API Key" : "API Key"}
-                        hint="密钥保存到 Windows 凭据管理器（com.basalt.workbench），不会写入 SQLite 或普通日志。留空表示保持现有密钥。"
+                      <section
+                        className="form-section"
+                        hidden={tab !== "models"}
                       >
-                        <div className="row">
-                          <Input
-                            type="password"
-                            className="mono"
-                            value={apiKey}
-                            disabled={clearKey}
-                            onChange={(event) => setApiKey(event.target.value)}
-                            placeholder={
-                              selected?.hasKey
-                                ? "已保存密钥，输入新值可替换"
-                                : "粘贴 API Key"
-                            }
-                            autoComplete="off"
-                          />
-                          <KeyRound size={14} style={{ color: "var(--fg-3)" }} />
+                        <div className="form-section-head">
+                          模型与能力
+                          <span className="right">
+                            <span
+                              className="mono"
+                              style={{ fontSize: 9, color: "var(--fg-3)" }}
+                            >
+                              {form.models.length} MODELS
+                            </span>
+                          </span>
                         </div>
-                      </Field>
-                      {selected?.hasKey ? (
-                        <label className="checkbox">
-                          <input
-                            type="checkbox"
-                            checked={clearKey}
-                            onChange={(event) => setClearKey(event.target.checked)}
-                          />
-                          保存时清除已存储的 API Key
-                        </label>
-                      ) : null}
-                    </div>
-                  </section>
-
-                  <section className="form-section">
-                    <div className="form-section-head">
-                      模型与能力
-                      <span className="right">
-                        <span
-                          className="mono"
-                          style={{ fontSize: 9, color: "var(--fg-3)" }}
-                        >
-                          {form.models.length} MODELS
-                        </span>
-                      </span>
-                    </div>
-                    <div className="form-section-body">
-                      <div className="model-section-intro">
-                        <div>
-                          <div className="model-section-title">模型列表</div>
-                          <div className="field-hint">
-                            模型 ID 用于接口调用；上下文窗口用于长度估算。能力状态可手动标记，真实调用后会继续更新。
-                          </div>
-                        </div>
-                        <Button size="sm" onClick={startAddingModel}>
-                          <Plus size={12} /> 添加模型
-                        </Button>
-                      </div>
-
-                      {addingModel ? (
-                        <div className="model-add-card">
-                          <div className="model-add-head">
+                        <div className="form-section-body">
+                          <div className="model-section-intro">
                             <div>
-                              <div className="model-add-title">添加模型</div>
+                              <div className="model-section-title">
+                                模型列表
+                              </div>
                               <div className="field-hint">
-                                先填模型 ID，名称、上下文和能力都可以稍后调整。
+                                模型 ID
+                                用于接口调用；上下文窗口用于长度估算。能力状态可手动标记，真实调用后会继续更新。
                               </div>
-                            </div>
-                            <IconButton
-                              label="关闭添加面板"
-                              size="sm"
-                              onClick={cancelAddingModel}
-                            >
-                              <X size={12} />
-                            </IconButton>
-                          </div>
-                          <div className="model-add-fields">
-                            <Field label="模型 ID">
-                              <Input
-                                autoFocus
-                                className="mono"
-                                placeholder="例如 gpt-4.1"
-                                value={modelDraft.id}
-                                onChange={(event) =>
-                                  setModelDraft((current) => ({
-                                    ...current,
-                                    id: event.target.value,
-                                  }))
-                                }
-                                onKeyDown={(event) => {
-                                  if (event.key === "Enter") addModel();
-                                }}
-                              />
-                            </Field>
-                            <Field label="显示名称（可选）">
-                              <Input
-                                placeholder="默认与模型 ID 相同"
-                                value={modelDraft.name}
-                                onChange={(event) =>
-                                  setModelDraft((current) => ({
-                                    ...current,
-                                    name: event.target.value,
-                                  }))
-                                }
-                              />
-                            </Field>
-                            <Field label="上下文窗口（tokens）">
-                              <div className="context-input">
-                                <Input
-                                  type="number"
-                                  min={1024}
-                                  step={1024}
-                                  className="mono"
-                                  placeholder="例如 128000"
-                                  value={modelDraft.context}
-                                  onChange={(event) =>
-                                    setModelDraft((current) => ({
-                                      ...current,
-                                      context: event.target.value,
-                                    }))
-                                  }
-                                />
-                                <span className="context-unit">tokens</span>
-                              </div>
-                            </Field>
-                          </div>
-                          <div className="model-add-actions">
-                            <Button
-                              size="sm"
-                              variant="primary"
-                              onClick={addModel}
-                            >
-                              <Plus size={12} /> 添加
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={cancelAddingModel}
-                            >
-                              取消
-                            </Button>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      <div className="model-list">
-                        {form.models.length === 0 && !addingModel ? (
-                          <div className="model-empty">
-                            <div className="model-empty-title">还没有模型</div>
-                            <div className="field-hint">
-                              手动添加模型，或保存后点击「测试连接 / 拉取模型」自动导入。
                             </div>
                             <Button size="sm" onClick={startAddingModel}>
                               <Plus size={12} /> 添加模型
                             </Button>
                           </div>
-                        ) : null}
-                        {form.models.map((model, index) => (
-                          <ModelCard
-                            key={`${model.id}-${index}`}
-                            model={model}
-                            category={form.category}
-                            expanded={expandedModel === index}
-                            defaultChat={form.defaultChatModel === model.id}
-                            defaultVision={form.defaultVisionModel === model.id}
-                            defaultImage={form.defaultImageModel === model.id}
-                            onToggle={() =>
-                              setExpandedModel((current) =>
-                                current === index ? null : index,
-                              )
-                            }
-                            onChange={(patch) => updateModel(index, patch)}
-                            onCapability={(key, value) =>
-                              updateCapability(index, key, value)
-                            }
-                            onBulkCaps={(value) =>
-                              setAllCapabilities(index, value)
-                            }
-                            onDefault={(key) => toggleDefaultModel(index, key)}
-                            onRemove={() => removeModel(index)}
-                            endpoint={endpointByModel.get(model.id)}
-                            detecting={detectingModel === model.id}
-                            onDetect={
-                              form.id
-                                ? () => void detectEndpoint(model.id)
-                                : undefined
-                            }
-                          />
-                        ))}
-                      </div>
 
-                      <div className="field-hint">
-                        未验证表示允许尝试但尚未确认；不支持的能力不会出现在模型选择、工具调用和路由中。
-                      </div>
-                    </div>
-                  </section>
+                          {addingModel ? (
+                            <div className="model-add-card">
+                              <div className="model-add-head">
+                                <div>
+                                  <div className="model-add-title">
+                                    添加模型
+                                  </div>
+                                  <div className="field-hint">
+                                    先填模型
+                                    ID，名称、上下文和能力都可以稍后调整。
+                                  </div>
+                                </div>
+                                <IconButton
+                                  label="关闭添加面板"
+                                  size="sm"
+                                  onClick={cancelAddingModel}
+                                >
+                                  <X size={12} />
+                                </IconButton>
+                              </div>
+                              <div className="model-add-fields">
+                                <Field label="模型 ID">
+                                  <Input
+                                    autoFocus
+                                    className="mono"
+                                    placeholder="例如 gpt-4.1"
+                                    value={modelDraft.id}
+                                    onChange={(event) =>
+                                      setModelDraft((current) => ({
+                                        ...current,
+                                        id: event.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={(event) => {
+                                      if (event.key === "Enter") addModel();
+                                    }}
+                                  />
+                                </Field>
+                                <Field label="显示名称（可选）">
+                                  <Input
+                                    placeholder="默认与模型 ID 相同"
+                                    value={modelDraft.name}
+                                    onChange={(event) =>
+                                      setModelDraft((current) => ({
+                                        ...current,
+                                        name: event.target.value,
+                                      }))
+                                    }
+                                  />
+                                </Field>
+                                <Field label="上下文窗口（tokens）">
+                                  <div className="context-input">
+                                    <Input
+                                      type="number"
+                                      min={1024}
+                                      step={1024}
+                                      className="mono"
+                                      placeholder="例如 128000"
+                                      value={modelDraft.context}
+                                      onChange={(event) =>
+                                        setModelDraft((current) => ({
+                                          ...current,
+                                          context: event.target.value,
+                                        }))
+                                      }
+                                    />
+                                    <span className="context-unit">tokens</span>
+                                  </div>
+                                </Field>
+                              </div>
+                              <div className="model-add-actions">
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  onClick={addModel}
+                                >
+                                  <Plus size={12} /> 添加
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={cancelAddingModel}
+                                >
+                                  取消
+                                </Button>
+                              </div>
+                            </div>
+                          ) : null}
 
-                  <section className="form-section">
-                    <div className="form-section-head">高级参数</div>
-                    <div className="form-section-body">
-                      <div className="form-grid">
-                        <Field
-                          label="自定义请求头（JSON）"
-                          hint="Content-Length、Authorization 等核心请求头会被忽略。"
-                        >
-                          <Textarea
-                            className="mono"
-                            rows={5}
-                            value={headersText}
-                            onChange={(event) => setHeadersText(event.target.value)}
-                            spellCheck={false}
-                          />
-                        </Field>
-                        <Field
-                          label="自定义请求参数（JSON）"
-                          hint="会合并到请求体；model、messages、tools、stream 等核心字段不会被覆盖。"
-                        >
-                          <Textarea
-                            className="mono"
-                            rows={5}
-                            value={paramsText}
-                            onChange={(event) => setParamsText(event.target.value)}
-                            spellCheck={false}
-                          />
-                        </Field>
-                      </div>
-                    </div>
-                  </section>
+                          <div className="model-list">
+                            {form.models.length === 0 && !addingModel ? (
+                              <div className="model-empty">
+                                <div className="model-empty-title">
+                                  还没有模型
+                                </div>
+                                <div className="field-hint">
+                                  手动添加模型，或保存后点击「测试连接 /
+                                  拉取模型」自动导入。
+                                </div>
+                                <Button size="sm" onClick={startAddingModel}>
+                                  <Plus size={12} /> 添加模型
+                                </Button>
+                              </div>
+                            ) : null}
+                            {form.models.map((model, index) => (
+                              <ModelCard
+                                key={`${model.id}-${index}`}
+                                model={model}
+                                category={form.category}
+                                protocol={form.protocol}
+                                contracts={form.gatewayProtocols ?? []}
+                                expanded={expandedModel === index}
+                                defaultChat={form.defaultChatModel === model.id}
+                                defaultVision={
+                                  form.defaultVisionModel === model.id
+                                }
+                                defaultImage={
+                                  form.defaultImageModel === model.id
+                                }
+                                onToggle={() =>
+                                  setExpandedModel((current) =>
+                                    current === index ? null : index,
+                                  )
+                                }
+                                onChange={(patch) => updateModel(index, patch)}
+                                onCapability={(key, value) =>
+                                  updateCapability(index, key, value)
+                                }
+                                onBulkCaps={(value) =>
+                                  setAllCapabilities(index, value)
+                                }
+                                onDefault={(key) =>
+                                  toggleDefaultModel(index, key)
+                                }
+                                onRemove={() => removeModel(index)}
+                                endpoint={
+                                  configSaved &&
+                                  (selected?.models.find(
+                                    (m) => m.id === model.id,
+                                  )?.protocolOverride ?? null) ===
+                                    (model.protocolOverride ?? null)
+                                    ? endpointByModel.get(model.id)
+                                    : undefined
+                                }
+                                detecting={
+                                  detectingModel ===
+                                  JSON.stringify([form.id, model.id])
+                                }
+                                onDetect={
+                                  configSaved &&
+                                  !detectingModel &&
+                                  selected?.models.some(
+                                    (m) =>
+                                      m.id === model.id &&
+                                      (m.protocolOverride ?? null) ===
+                                        (model.protocolOverride ?? null),
+                                  )
+                                    ? () => void detectEndpoint(model.id)
+                                    : undefined
+                                }
+                              />
+                            ))}
+                          </div>
 
-                  <div className="form-actions">
-                    <span className="mono" style={{ fontSize: 9, color: "var(--fg-3)" }}>
-                      {selected?.lastTestedAt
-                        ? `最近测试：${new Date(selected.lastTestedAt).toLocaleString("zh-CN")}`
-                        : "尚未测试连接"}
-                    </span>
-                    <span className="spacer" />
-                    <Button onClick={() => void testConnection()} loading={testing}>
-                      <Wifi size={12} /> 测试连接
-                    </Button>
-                    <Button
-                      variant="primary"
-                      onClick={() => void save()}
-                      loading={saving}
+                          <div className="field-hint">
+                            未验证表示允许尝试但尚未确认；不支持的能力不会出现在模型选择、工具调用和路由中。
+                          </div>
+                        </div>
+                      </section>
+
+                      <section
+                        className="form-section"
+                        hidden={tab !== "advanced"}
+                      >
+                        <div className="form-section-head">高级参数</div>
+                        <div className="form-section-body">
+                          <div className="form-grid">
+                            <Field
+                              label="自定义请求头（JSON）"
+                              hint="Content-Length、Authorization 等核心请求头会被忽略。"
+                            >
+                              <Textarea
+                                className="mono"
+                                rows={5}
+                                id="pr-headers"
+                                aria-invalid={fieldError?.field === "headers"}
+                                aria-describedby={
+                                  fieldError?.field === "headers"
+                                    ? "pr-error"
+                                    : undefined
+                                }
+                                value={headersText}
+                                onChange={(event) => {
+                                  setFieldError(null);
+                                  setHeadersText(event.target.value);
+                                }}
+                                spellCheck={false}
+                              />
+                            </Field>
+                            <Field
+                              label="自定义请求参数（JSON）"
+                              hint="会合并到请求体；model、messages、tools、stream 等核心字段不会被覆盖。"
+                            >
+                              <Textarea
+                                className="mono"
+                                rows={5}
+                                id="pr-params"
+                                aria-invalid={fieldError?.field === "params"}
+                                aria-describedby={
+                                  fieldError?.field === "params"
+                                    ? "pr-error"
+                                    : undefined
+                                }
+                                value={paramsText}
+                                onChange={(event) => {
+                                  setFieldError(null);
+                                  setParamsText(event.target.value);
+                                }}
+                                spellCheck={false}
+                              />
+                            </Field>
+                          </div>
+                        </div>
+                      </section>
+                    </fieldset>
+                  </div>
+                )}
+              </div>
+              {form && (
+                <div className="pr-dock">
+                  {!testResult &&
+                    !dirty &&
+                    !testing &&
+                    !fieldError &&
+                    selected?.lastTestedAt && (
+                      <p className="pr-last">
+                        <span>
+                          {selected.lastStatus === "ok"
+                            ? "上次目录读取成功"
+                            : "上次目录读取失败"}
+                        </span>{" "}
+                        ·{" "}
+                        <time dateTime={selected.lastTestedAt}>
+                          {relativeTime(selected.lastTestedAt)}
+                        </time>
+                      </p>
+                    )}
+                  {testResult && !dirty && (
+                    <div
+                      className="pr-feedback"
+                      role="status"
+                      data-ok={testResult.ok}
                     >
-                      <Save size={12} /> 保存配置
+                      {testResult.ok ? (
+                        <Check size={16} />
+                      ) : (
+                        <AlertCircle size={16} />
+                      )}
+                      <div>
+                        <strong>
+                          {testResult.ok ? "已读取模型目录" : "目录读取失败"}
+                        </strong>
+                        {testResult.ok &&
+                          testResult.discoveredCount != null && (
+                            <code>
+                              {testResult.discoveredCount} <span>项</span>
+                            </code>
+                          )}
+                        {testResult.httpStatus != null && (
+                          <code>HTTP {testResult.httpStatus}</code>
+                        )}
+                        {testResult.latencyMs > 0 && (
+                          <code>{testResult.latencyMs} ms</code>
+                        )}
+                        <p>{catalogAdvice(testResult)}</p>
+                      </div>
+                      {!testResult.ok &&
+                        (testResult.httpStatus === 401 ||
+                          testResult.httpStatus === 403 ||
+                          testResult.httpStatus === 404) && (
+                          <button
+                            className="pr-fix"
+                            onClick={() => {
+                              setTab("connection");
+                              setFocusField(
+                                testResult.httpStatus === 404
+                                  ? "pr-base"
+                                  : "pr-key",
+                              );
+                            }}
+                          >
+                            {testResult.httpStatus === 404
+                              ? "检查地址"
+                              : "检查密钥"}
+                            <ArrowRight size={12} />
+                          </button>
+                        )}
+                    </div>
+                  )}
+                  {fieldError && (
+                    <div className="pr-form-error" role="alert" id="pr-error">
+                      {fieldError.message}
+                    </div>
+                  )}
+                  <div className="pr-actions">
+                    <small role="status">
+                      {saving
+                        ? "正在保存…"
+                        : testing
+                          ? "正在读取模型目录…"
+                          : dirty || unfinishedModel
+                            ? "有未保存更改"
+                            : form.id
+                              ? "配置已保存"
+                              : "尚未保存"}
+                    </small>
+                    {form.id && !dirty && testResult?.ok && (
+                      <Button
+                        size="sm"
+                        onClick={() =>
+                          setView(
+                            form.category === "chat" ? "workbench" : "images",
+                          )
+                        }
+                      >
+                        {form.category === "chat" ? "返回工作台" : "图像工作区"}{" "}
+                        <ArrowRight size={13} />
+                      </Button>
+                    )}
+                    <Button
+                      disabled={
+                        busy ||
+                        !!detectingModel ||
+                        !form.id ||
+                        dirty ||
+                        unfinishedModel
+                      }
+                      variant={form.id && !dirty ? "primary" : "default"}
+                      title="只读取模型目录，不发送对话或图像请求。"
+                      loading={testing}
+                      onClick={() => void testConnection()}
+                    >
+                      <Database size={13} />
+                      读取模型目录
                     </Button>
+                    {(!form.id || dirty) && (
+                      <Button
+                        disabled={busy || !!detectingModel}
+                        variant="primary"
+                        loading={saving}
+                        onClick={() => void save()}
+                      >
+                        <Save size={13} />
+                        保存配置
+                      </Button>
+                    )}
                   </div>
                 </div>
               )}
@@ -1203,13 +1712,22 @@ export function ProvidersView() {
         </div>
       </div>
 
+      {discardAction && (
+        <DiscardDialog
+          onCancel={() => setDiscardAction(null)}
+          onDiscard={() => {
+            setDiscardAction(null);
+            discardAction.run();
+          }}
+        />
+      )}
       <ConfirmDialog
         open={deleteTarget !== null}
         title="删除供应商"
         message={
           <>
-            将删除 <strong>{deleteTarget?.name}</strong> 的配置与已保存的 API Key。
-            历史会话与生成记录会保留，但引用此供应商的路由将被清空。
+            将删除 <strong>{deleteTarget?.name}</strong> 的配置与已保存的 API
+            Key。 历史会话与生成记录会保留，但引用此供应商的路由将被清空。
           </>
         }
         confirmLabel="删除"
@@ -1218,24 +1736,76 @@ export function ProvidersView() {
         onConfirm={() => {
           if (!deleteTarget) return;
           const id = deleteTarget.id;
+          const token = epoch.current;
+          pending.current = true;
           setDeleteTarget(null);
           void api
             .providerDelete(id)
             .then(async () => {
               await refreshProviders();
+              if (token !== epoch.current) return;
+              resetScope();
+              baseline.current = null;
+              setPane("library");
               setSelectedId(null);
+              setApiKey("");
+              setClearKey(false);
               setForm(null);
               notify("success", "供应商已删除");
             })
-            .catch((error) => notify("error", "删除失败", errorMessage(error)));
+            .catch((error) => notify("error", "删除失败", errorMessage(error)))
+            .finally(() => {
+              if (token === epoch.current) pending.current = false;
+            });
         }}
       />
     </div>
   );
 }
 
+function DiscardDialog({
+  onCancel,
+  onDiscard,
+}: {
+  onCancel: () => void;
+  onDiscard: () => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const d = ref.current;
+    d?.showModal();
+    return () => {
+      d?.close();
+    };
+  }, []);
+  return (
+    <dialog
+      className="pr-discard"
+      ref={ref}
+      aria-labelledby="pr-discard-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        onCancel();
+      }}
+    >
+      <h2 id="pr-discard-title">放弃未保存的配置？</h2>
+      <p>当前配置尚未保存。继续将丢弃这些改动。</p>
+      <div>
+        <Button autoFocus onClick={onCancel}>
+          继续编辑
+        </Button>
+        <Button variant="danger" onClick={onDiscard}>
+          放弃更改
+        </Button>
+      </div>
+    </dialog>
+  );
+}
+
 function ModelCard({
+  contracts,
   model,
+  protocol,
   category,
   expanded,
   defaultChat,
@@ -1252,6 +1822,8 @@ function ModelCard({
   onDetect,
 }: {
   model: ProviderModel;
+  contracts: string[];
+  protocol: string;
   category: "chat" | "image";
   expanded: boolean;
   defaultChat: boolean;
@@ -1275,7 +1847,8 @@ function ModelCard({
   const summaryCaps = SUMMARY_CAPS[category].filter(
     (key) => model.capabilities[key] !== "unsupported",
   );
-  const initial = (model.name || model.id).trim().charAt(0).toUpperCase() || "M";
+  const initial =
+    (model.name || model.id).trim().charAt(0).toUpperCase() || "M";
   const context = formatContextLength(model.contextLength);
 
   return (
@@ -1310,7 +1883,9 @@ function ModelCard({
                   <span className="model-card-dot" />
                   <span className="model-card-route">
                     {providerProtocolLabel(endpoint.protocol)}
-                    {endpoint.latencyMs ? ` · ${endpoint.latencyMs}ms` : ""}
+                    {endpoint.latencyMs != null
+                      ? ` · ${endpoint.latencyMs}ms`
+                      : ""}
                   </span>
                 </>
               ) : null}
@@ -1406,54 +1981,64 @@ function ModelCard({
             </span>
           </div>
 
-          <div className="model-api-panel">
-            <div className="model-api-copy">
-              <span className="field-label">自动接口</span>
-              <span className="field-hint">
-                首次调用后检测可用端点；同供应商下优先低延迟与缓存友好协议。
-              </span>
-              <div
-                className="model-api-meta"
-                title={endpoint?.note ?? endpoint?.source ?? undefined}
-              >
+          {category === "chat" ? (
+            <div className="model-api-panel">
+              <div className="model-api-copy">
+                <span className="field-label">模型接口</span>
+                {["openai_chat", "openai_responses"].includes(protocol) ? (
+                  <Select
+                    title="模型接口策略"
+                    value={model.protocolOverride ?? ""}
+                    onChange={(event) =>
+                      onChange({ protocolOverride: event.target.value || null })
+                    }
+                  >
+                    <option value="">自动选择</option>
+                    {availableProtocols(protocol, contracts).map((p) => (
+                      <option value={p} key={p}>
+                        {p === "openai_chat"
+                          ? "固定 · Chat Completions"
+                          : p === "openai_responses"
+                            ? "固定 · Responses"
+                            : providerProtocolLabel(p)}
+                      </option>
+                    ))}
+                  </Select>
+                ) : null}
                 {endpoint ? (
-                  <>
-                    <Badge tone="ok">
-                      {providerProtocolLabel(endpoint.protocol)}
+                  <div className="model-api-meta">
+                    <Badge tone={endpoint.latencyMs != null ? "ok" : "info"}>
+                      {routeLabels[endpoint.selection] ?? "历史检测"}
                     </Badge>
-                    {endpoint.latencyMs ? (
-                      <span>{endpoint.latencyMs}ms</span>
-                    ) : null}
-                    {endpoint.costTier ? (
-                      <span>
-                        成本{" "}
-                        {COST_TIER_LABELS[endpoint.costTier] ??
-                          endpoint.costTier}
-                      </span>
-                    ) : null}
-                    {endpoint.speed ? (
-                      <span>
-                        速度 {SPEED_LABELS[endpoint.speed] ?? endpoint.speed}
-                      </span>
-                    ) : null}
-                  </>
-                ) : (
-                  <span>等待首次调用或手动检测</span>
-                )}
+                    <span>{providerProtocolLabel(endpoint.protocol)}</span>
+                    <span>
+                      {endpoint.latencyMs != null
+                        ? `上次检测 ${endpoint.latencyMs}ms`
+                        : "尚未实测"}
+                    </span>
+                  </div>
+                ) : null}
+                {endpoint && <RouteEvidence route={endpoint} />}
+                <span className="field-hint">
+                  检测使用已保存的配置，发送不含对话内容的短请求，可能计费。固定接口不会尝试其他协议。
+                </span>
               </div>
-            </div>
-            {onDetect ? (
               <Button
                 size="xs"
                 variant="ghost"
-                onClick={onDetect}
+                disabled={!onDetect}
                 loading={detecting}
-                title="发送一次极小的探测请求，检测可用接口"
+                onClick={onDetect}
+                title={
+                  onDetect
+                    ? "验证非流式基础对话，不验证工具或视觉"
+                    : "请先保存并启用供应商，或等待当前检测完成"
+                }
               >
                 <RefreshCw size={11} /> 检测接口
               </Button>
-            ) : null}
-          </div>
+            </div>
+          ) : null}
 
           <div className="cap-panel">
             <div className="cap-panel-head">
@@ -1464,16 +2049,10 @@ function ModelCard({
                 </span>
               </div>
               <div className="cap-bulk-actions">
-                <button
-                  type="button"
-                  onClick={() => onBulkCaps("verified")}
-                >
+                <button type="button" onClick={() => onBulkCaps("verified")}>
                   全部可用
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onBulkCaps("unverified")}
-                >
+                <button type="button" onClick={() => onBulkCaps("unverified")}>
                   全部未验证
                 </button>
               </div>
@@ -1497,10 +2076,7 @@ function ModelCard({
                           data-state={state}
                           value={state}
                           onChange={(event) =>
-                            onCapability(
-                              key,
-                              event.target.value as CapState,
-                            )
+                            onCapability(key, event.target.value as CapState)
                           }
                         >
                           {CAP_STATES.map((item) => (
@@ -1535,11 +2111,7 @@ function ModelCard({
                     )}
                     onClick={() => onDefault("defaultChatModel")}
                   >
-                    {defaultChat ? (
-                      <Check size={11} />
-                    ) : (
-                      <Star size={11} />
-                    )}
+                    {defaultChat ? <Check size={11} /> : <Star size={11} />}
                     默认对话
                   </button>
                   <button
@@ -1550,11 +2122,7 @@ function ModelCard({
                     )}
                     onClick={() => onDefault("defaultVisionModel")}
                   >
-                    {defaultVision ? (
-                      <Check size={11} />
-                    ) : (
-                      <Star size={11} />
-                    )}
+                    {defaultVision ? <Check size={11} /> : <Star size={11} />}
                     默认视觉
                   </button>
                 </>
@@ -1580,23 +2148,29 @@ function ModelCard({
 }
 
 function TemplatePanel({
+  busy,
   provider,
   onUse,
 }: {
   provider: Provider;
+  busy: boolean;
   onUse: () => void;
 }) {
   return (
     <div className="provider-form">
       <div className="form-actions">
         <div>
-          <div className="section-label">PROVIDER TEMPLATE</div>
-          <div style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}>
+          <div className="section-label">配置模板</div>
+          <div
+            data-pr-heading
+            tabIndex={-1}
+            style={{ fontSize: 16, fontWeight: 600, marginTop: 2 }}
+          >
             {provider.name}
           </div>
         </div>
         <span className="spacer" />
-        <Button variant="primary" onClick={onUse}>
+        <Button variant="primary" loading={busy} onClick={onUse}>
           <Plus size={12} /> 使用模板创建供应商
         </Button>
       </div>
@@ -1605,30 +2179,52 @@ function TemplatePanel({
         <div className="form-section-body">
           <div className="form-grid">
             <Field label="分类">
-              <Input readOnly value={provider.category === "image" ? "图像生成" : "对话 / Agent"} />
+              <Input
+                readOnly
+                value={
+                  provider.category === "image" ? "图像生成" : "对话 / Agent"
+                }
+              />
             </Field>
             <Field label="协议">
-              <Input readOnly value={providerProtocolLabel(provider.protocol)} />
+              <Input
+                readOnly
+                value={providerProtocolLabel(provider.protocol)}
+              />
             </Field>
-            <Field label="推荐 Base URL" hint="模板 Base URL 可随意修改，部分兼容接口需要自带 /v1。">
-              <Input readOnly className="mono" value={provider.baseUrl || "（需要手动填写）"} />
+            <Field
+              label="推荐 Base URL"
+              hint="模板 Base URL 可随意修改，部分兼容接口需要自带 /v1。"
+            >
+              <Input
+                readOnly
+                className="mono"
+                value={provider.baseUrl || "（需要手动填写）"}
+              />
             </Field>
             <Field label="默认模型">
               <Input
                 readOnly
-                value={provider.defaultChatModel ?? provider.defaultImageModel ?? "拉取模型后设置"}
+                value={
+                  provider.defaultChatModel ??
+                  provider.defaultImageModel ??
+                  "拉取模型后设置"
+                }
               />
             </Field>
           </div>
           <div className="warning-box">
-            模板只是初始配置，不会自动验证能力。使用模板创建供应商后，请填写 API Key，
-            保存并执行连接测试；模型能力需要真实调用或你的明确标记。
+            模板只是初始配置，不会自动验证能力。使用模板创建供应商后，请填写 API
+            Key， 保存并执行连接测试；模型能力需要真实调用或你的明确标记。
           </div>
         </div>
       </section>
       <section className="form-section">
         <div className="form-section-head">说明</div>
-        <div className="form-section-body" style={{ fontSize: 11.5, color: "var(--fg-2)", lineHeight: 1.65 }}>
+        <div
+          className="form-section-body"
+          style={{ fontSize: 11.5, color: "var(--fg-2)", lineHeight: 1.65 }}
+        >
           {templateDescription(provider.protocol)}
         </div>
       </section>

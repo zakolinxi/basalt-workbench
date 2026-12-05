@@ -47,26 +47,10 @@ fn is_version_segment(segment: &str) -> bool {
 }
 
 fn is_local_host(host: &str) -> bool {
-    let host = host.trim().to_ascii_lowercase();
-    if host.starts_with("localhost")
-        || host.starts_with("127.")
-        || host.starts_with("0.0.0.0")
-        || host.starts_with("[::1]")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("host.docker.internal")
-        || host.ends_with(".local")
-    {
+    if matches!(host, "localhost" | "host.docker.internal" | "[::1]") || host.ends_with(".local") {
         return true;
     }
-    if let Some(rest) = host.strip_prefix("172.") {
-        if let Some(second) = rest.split('.').next() {
-            if let Ok(octet) = second.parse::<u8>() {
-                return (16..=31).contains(&octet);
-            }
-        }
-    }
-    false
+    host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_private() || ip.is_loopback() || ip.is_unspecified())
 }
 
 /// Fills in the scheme and API version path so only a host is required.
@@ -81,7 +65,8 @@ pub fn normalize_base_url(raw: &str, protocol: &str) -> String {
     }
     let mut input = raw.to_string();
     if !input.contains("://") {
-        let local = protocol == "ollama" || is_local_host(raw);
+        let local = Url::parse(&format!("https://{raw}"))
+            .is_ok_and(|u| u.host_str().is_some_and(is_local_host));
         input = format!("{}{}", if local { "http://" } else { "https://" }, input);
     }
     let Ok(mut url) = Url::parse(&input) else {
@@ -238,6 +223,9 @@ mod tests {
 
     #[test]
     fn local_gateways_default_to_http() {
+        assert_eq!(openai("localhost.gateway.example"), "https://localhost.gateway.example/v1");
+        assert_eq!(openai("desk.local:443"), "http://desk.local:443/v1");
+        assert_eq!(normalize_base_url("gateway.example", "ollama"), "https://gateway.example");
         assert_eq!(
             openai("192.168.1.8:8080"),
             "http://192.168.1.8:8080/v1"

@@ -25,6 +25,7 @@ pub fn open_db(data_dir: &Path) -> AppResult<Connection> {
 
 fn migrate(conn: &Connection) -> AppResult<()> {
     for (table, column, ddl) in [
+        ("providers", "gateway_protocols_json", "ALTER TABLE providers ADD COLUMN gateway_protocols_json TEXT NOT NULL DEFAULT '[]'"),
         ("sessions", "reasoning_effort", "ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT"),
         ("tasks", "reasoning_effort", "ALTER TABLE tasks ADD COLUMN reasoning_effort TEXT"),
     ] {
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS providers (
   protocol TEXT NOT NULL,
   base_url TEXT NOT NULL DEFAULT '',
   models_json TEXT NOT NULL DEFAULT '[]',
+  gateway_protocols_json TEXT NOT NULL DEFAULT '[]',
   default_chat_model TEXT,
   default_vision_model TEXT,
   default_image_model TEXT,
@@ -361,6 +363,7 @@ fn preset_model(
     capabilities.reasoning = if reasoning { CAP_UNVERIFIED } else { CAP_UNSUPPORTED }.into();
     capabilities.multi_tool = capabilities.tools.clone();
     ProviderModel {
+        protocol_override: None,
         id: id.into(),
         name: name.into(),
         context_length: Some(context_length),
@@ -714,7 +717,12 @@ pub fn row_to_provider(row: &Row<'_>) -> rusqlite::Result<Provider> {
     let models_raw: String = row.get("models_json")?;
     let headers_raw: String = row.get("headers_json")?;
     let params_raw: String = row.get("params_json")?;
+    let contracts: String = row.get("gateway_protocols_json")?;
+    let gateway_protocols = serde_json::from_str(&contracts).map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+        row.as_ref().column_index("gateway_protocols_json").unwrap_or(0), rusqlite::types::Type::Text, Box::new(e),
+    ))?;
     Ok(Provider {
+        gateway_protocols,
         id: row.get("id")?,
         name: row.get("name")?,
         category: row.get("category")?,
@@ -920,6 +928,17 @@ pub fn get_project(conn: &Connection, id: &str) -> AppResult<Project> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_provider_database_gains_an_empty_gateway_contract() {
+        let conn=Connection::open_in_memory().unwrap();
+        conn.execute_batch(&SCHEMA.replace("  gateway_protocols_json TEXT NOT NULL DEFAULT '[]',\n", "")).unwrap();
+        conn.execute("INSERT INTO providers(id,name,category,protocol,base_url,created_at,updated_at) VALUES('old','Alias','chat','openai_chat','https://gateway.example/v1','','')",[]).unwrap();
+        migrate(&conn).unwrap();migrate(&conn).unwrap();
+        assert!(get_provider_row(&conn,"old").unwrap().gateway_protocols.is_empty());
+        conn.execute("UPDATE providers SET gateway_protocols_json='[\"openai_chat\",\"anthropic\"]' WHERE id='old'",[]).unwrap();
+        assert_eq!(get_provider_row(&conn,"old").unwrap().gateway_protocols,vec!["openai_chat","anthropic"]);
+    }
 
     #[test]
     fn seeds_templates_without_mock() {

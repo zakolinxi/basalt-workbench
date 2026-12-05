@@ -1,400 +1,421 @@
-import { useMemo, useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
-  Bot,
-  CheckCircle2,
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronRight,
   Circle,
-  FileCode,
-  Loader2,
-  ShieldCheck,
-  XCircle,
+  CircleDot,
+  GitBranch,
+  ListChecks,
+  ScanEye,
+  Search,
+  SlidersHorizontal,
 } from "lucide-react";
-import clsx from "clsx";
 import { api, errorMessage } from "../lib/api";
 import { useAppStore } from "../lib/store";
-import { Modal } from "./ui";
+import {
+  agentState,
+  isDoneStep,
+  isLiveTask,
+  planGroup,
+} from "../lib/taskInspector";
+import type { SubagentRun, Task, TaskStep } from "../lib/types";
 import { Markdown } from "./Markdown";
+import { Button, Modal, TaskStatusBadge } from "./ui";
 
-function StepIcon({ status }: { status: string }) {
-  if (status === "done") {
-    return <CheckCircle2 size={12} className="text-ok" />;
-  }
-  if (status === "in_progress") {
-    return (
-      <Loader2
-        size={12}
-        style={{ animation: "spin .8s linear infinite" }}
-      />
-    );
-  }
-  if (status === "failed") {
-    return <XCircle size={12} className="text-err" />;
-  }
-  return <Circle size={10} />;
+const runLabels: Record<string, string> = {
+  failed: "失败",
+  interrupted: "已中断",
+  unconfirmed: "未记录结束状态",
+  running: "执行中",
+  queued: "排队中",
+  cancelled: "已取消",
+  completed: "已完成",
+};
+const roles: Record<string, string> = {
+  researcher: "研究",
+  reviewer: "审查",
+  planner: "规划",
+};
+const statusLabels = ["需要处理", "进行中", "待处理", "已完成"];
+type Entry = { step: TaskStep; index: number };
+
+function Sort({
+  sequence,
+  change,
+  chronological,
+  label,
+}: {
+  sequence: boolean;
+  change: (v: boolean) => void;
+  chronological: string;
+  label: string;
+}) {
+  return (
+    <label className="wi-sort">
+      <SlidersHorizontal size={12} />
+      <span>{sequence ? chronological : "按状态"}</span>
+      <ChevronDown size={11} />
+      <select
+        aria-label={label}
+        value={sequence ? "sequence" : "state"}
+        onChange={(e) => change(e.target.value === "sequence")}
+      >
+        <option value="state">按状态</option>
+        <option value="sequence">{chronological}</option>
+      </select>
+    </label>
+  );
 }
 
-export function TaskRail() {
-  const task = useAppStore(
-    (state) => state.tasks.find((item) => item.id === state.activeTaskId) ?? null,
-  );
-  const changes = useAppStore((state) => state.changes);
-  const taskDetail = useAppStore((state) =>
-    state.activeTaskId ? state.taskDetails[state.activeTaskId] : undefined,
-  );
-  const openTaskChangeDiff = useAppStore((state) => state.openTaskChangeDiff);
-  const setRightTab = useAppStore((state) => state.setRightTab);
-  const notify = useAppStore((state) => state.notify);
-  const [showAll, setShowAll] = useState(false);
-  const [reviewOpen, setReviewOpen] = useState(false);
-  const [reviewing, setReviewing] = useState(false);
-  const [reviewText, setReviewText] = useState("");
-  const [reviewError, setReviewError] = useState<string | null>(null);
-  const [agentOpen, setAgentOpen] = useState<{
-    id: string;
-    role: string;
-    task: string;
-    status: string;
-    report?: string;
-    error?: string;
-    rounds: number;
-    toolCalls: number;
-  } | null>(null);
-  const [agentsOpen, setAgentsOpen] = useState(false);
-
-  const subagents = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        id: string;
-        role: string;
-        task: string;
-        status: string;
-        report?: string;
-        error?: string;
-        rounds: number;
-        toolCalls: number;
-      }
-    >();
-    for (const event of taskDetail?.events ?? []) {
-      const payload = (event.payload ?? {}) as Record<string, any>;
-      const id = String(payload.runId ?? "");
-      if (!id) continue;
-      if (event.type === "SubagentStarted") {
-        map.set(id, {
-          id,
-          role: String(payload.role ?? "researcher"),
-          task: String(payload.task ?? ""),
-          status: "running",
-          rounds: 0,
-          toolCalls: 0,
-        });
-      } else if (event.type === "SubagentCompleted") {
-        const existing = map.get(id);
-        map.set(id, {
-          id,
-          role: String(payload.role ?? existing?.role ?? "researcher"),
-          task: String(payload.task ?? existing?.task ?? ""),
-          status: String(payload.status ?? "completed"),
-          report:
-            typeof payload.report === "string" ? payload.report : undefined,
-          error: typeof payload.error === "string" ? payload.error : undefined,
-          rounds: Number(payload.rounds ?? existing?.rounds ?? 0),
-          toolCalls: Number(payload.toolCalls ?? existing?.toolCalls ?? 0),
-        });
-      }
-    }
-    return [...map.values()];
-  }, [taskDetail?.events]);
-
-  if (!task) return null;
-
-  const steps = task.plan ?? [];
-  if (steps.length === 0 && changes.length === 0 && subagents.length === 0) {
-    return null;
-  }
-  const visibleSteps = steps.slice(0, 3);
-  const done = steps.filter(
-    (step) =>
-      step.status === "done" ||
-      (task.status === "completed" && step.status !== "failed"),
-  ).length;
-  const canReview = Boolean(
-    changes.length > 0 &&
-      !["queued", "running", "waitingApproval"].includes(task.status),
-  );
-
-  const runReview = async () => {
-    setReviewing(true);
-    setReviewOpen(true);
-    setReviewText("");
-    setReviewError(null);
-    try {
-      setReviewText(await api.reviewTask(task.id));
-    } catch (error) {
-      const message = errorMessage(error);
-      setReviewError(message);
-      notify("error", "代码审查失败", message);
-    } finally {
-      setReviewing(false);
-    }
-  };
-
+function Section({
+  title,
+  accessory,
+  children,
+}: {
+  title: string;
+  accessory?: ReactNode;
+  children: ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(true);
   return (
-    <>
-      {steps.length > 0 ? (
-        <section className="rail-todo">
-          <div className="rail-head">
-            <span className="section-label">TODO</span>
-            <span className="rail-count">
-              {done}/{steps.length}
+    <section className="wi-section">
+      <header>
+        <h3>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <ChevronRight size={14} />
+            {title}
+          </button>
+        </h3>
+        {accessory}
+      </header>
+      <div hidden={!expanded}>{children}</div>
+    </section>
+  );
+}
+
+function Steps({ entries, ended }: { entries: Entry[]; ended: boolean }) {
+  return (
+    <ol className="wi-steps">
+      {entries.map(({ step, index }) => {
+        const group = planGroup(step.status),
+          Icon = [AlertCircle, CircleDot, Circle, Check][group];
+        const status =
+          group === 1 && ended ? "结束时进行中" : statusLabels[group];
+        return (
+          <li key={index} value={index + 1} data-group={group}>
+            <span className="wi-node" role="img" aria-label={status}>
+              <Icon size={15} />
             </span>
-            {steps.length > 3 ? (
-              <button
-                type="button"
-                className="rail-more"
-                onClick={() => setShowAll(true)}
-              >
-                显示更多
-              </button>
-            ) : null}
-          </div>
-          <div className="plan-steps rail-plan">
-            {visibleSteps.map((step, index) => {
-              const status =
-                task.status === "completed" && step.status !== "failed"
-                  ? "done"
-                  : step.status;
-              return (
-                <div
-                  className={clsx("plan-step", status)}
-                  key={`${step.title}-${index}`}
-                >
-                  <span className="icon">
-                    <StepIcon status={status} />
-                  </span>
-                  <span className="rail-plan-copy">
-                    <span className="text">{step.title}</span>
-                    {step.detail ? (
-                      <span className="detail">{step.detail}</span>
-                    ) : null}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      ) : null}
-      {subagents.length > 0 ? (
-        <section className="rail-agents">
-          <div className="rail-head">
-            <span className="section-label">子代理</span>
-            <span className="rail-count">
-              {subagents.filter((agent) => agent.status === "completed").length}/
-              {subagents.length}
-            </span>
-            {subagents.length > 3 ? (
-              <button
-                type="button"
-                className="rail-more"
-                onClick={() => setAgentsOpen(true)}
-              >
-                全部
-              </button>
-            ) : null}
-          </div>
-          <div className="rail-agent-list">
-            {subagents.slice(0, 3).map((agent) => (
-              <button
-                type="button"
-                className="rail-agent"
-                key={agent.id}
-                onClick={() => setAgentOpen(agent)}
-                title={agent.task}
-              >
-                <span className="rail-agent-icon">
-                  {agent.status === "running" ? (
-                    <Loader2
-                      size={11}
-                      style={{ animation: "spin .8s linear infinite" }}
-                    />
-                  ) : agent.status === "completed" ? (
-                    <CheckCircle2 size={11} className="text-ok" />
-                  ) : agent.status === "cancelled" ? (
-                    <Circle size={10} />
-                  ) : (
-                    <XCircle size={11} className="text-err" />
-                  )}
-                </span>
-                <span className="rail-agent-copy">
-                  <span className="role">
-                    <Bot size={9} /> {agent.role}
-                  </span>
-                  <span className="task truncate">{agent.task}</span>
-                </span>
-                <span className="rail-agent-meta">
-                  {agent.rounds > 0 ? `${agent.rounds}R` : ""}
-                  {agent.toolCalls > 0 ? ` · ${agent.toolCalls}T` : ""}
-                </span>
-              </button>
-            ))}
-          </div>
-        </section>
-      ) : null}
-      <section className="rail-changes">
-        <div className="rail-head">
-          <span className="section-label">代码变更</span>
-          <span className="rail-count">{changes.length}</span>
-          {canReview ? (
-            <button
-              type="button"
-              className="rail-more rail-review"
-              onClick={() => void runReview()}
-            >
-              <ShieldCheck size={9} /> AI 审查
-            </button>
-          ) : null}
-          {changes.length > 0 ? (
-            <button
-              type="button"
-              className="rail-more"
-              onClick={() => setRightTab("changes")}
-            >
-              全部
-            </button>
-          ) : null}
-        </div>
-        {changes.length === 0 ? (
-          <div className="rail-empty">暂无代码变更</div>
-        ) : (
-          <div className="rail-change-list">
-            {changes.map((change) => (
-              <button
-                type="button"
-                className="rail-change"
-                key={change.id}
-                onClick={() => void openTaskChangeDiff(change)}
-                title="打开 Diff"
-              >
-                <FileCode size={11} />
-                <span className="path truncate">{change.path}</span>
-                <span className="st">{change.status}</span>
-              </button>
-            ))}
-          </div>
-        )}
-      </section>
-      <Modal
-        open={showAll}
-        onClose={() => setShowAll(false)}
-        kicker="TASK PLAN"
-        title={`全部 TODO · ${steps.length} 项`}
-        size="lg"
-      >
-        <div className="plan-steps modal-plan">
-          {steps.map((step, index) => {
-            const status =
-              task.status === "completed" && step.status !== "failed"
-                ? "done"
-                : step.status;
-            return (
-              <div
-                className={clsx("plan-step", status)}
-                key={`${step.title}-${index}`}
-              >
-                <span className="icon">
-                  <StepIcon status={status} />
-                </span>
-                <span>
-                  <span className="text">{step.title}</span>
-                  {step.detail ? <div className="detail">{step.detail}</div> : null}
-                </span>
+            <div className="wi-step-copy">
+              <div>
+                <strong data-i18n-skip>{step.title}</strong>
+                {group < 2 && <small>{status}</small>}
               </div>
-            );
-          })}
-        </div>
-      </Modal>
-      <Modal
-        open={reviewOpen}
-        onClose={() => setReviewOpen(false)}
-        kicker="AI CODE REVIEW"
-        title={`审查 · ${task.title}`}
-        size="lg"
-      >
-        {reviewing ? (
-          <div className="inline-flex" style={{ padding: 16 }}>
-            <span className="spinner" /> 正在请求审查模型…
-          </div>
-        ) : reviewError ? (
-          <div className="timeline-error">{reviewError}</div>
-        ) : (
-          <Markdown content={reviewText} />
-        )}
-      </Modal>
-      <Modal
-        open={agentOpen !== null}
-        onClose={() => setAgentOpen(null)}
-        kicker={`SUBAGENT · ${agentOpen?.status?.toUpperCase() ?? ""}`}
-        title={`${agentOpen?.role ?? ""} 子代理`}
-        size="lg"
-      >
-        {agentOpen ? (
-          <div className="agent-detail">
-            <div className="agent-detail-task">{agentOpen.task}</div>
-            <div className="agent-detail-meta">
-              <span>{agentOpen.rounds} 轮</span>
-              <span>{agentOpen.toolCalls} 次工具调用</span>
+              {step.detail && <p data-i18n-skip>{step.detail}</p>}
             </div>
-            {agentOpen.error ? (
-              <div className="timeline-error">{agentOpen.error}</div>
-            ) : agentOpen.report ? (
-              <Markdown content={agentOpen.report} />
-            ) : (
-              <div className="rail-empty">子代理仍在执行，完成后会显示报告。</div>
-            )}
+            <span className="wi-step-no" title="计划序号">
+              {String(index + 1).padStart(2, "0")}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function Plan({ task }: { task: Task }) {
+  const [sequence, setSequence] = useState(false);
+  const entries = (task.plan ?? []).map((step, index) => ({ step, index }));
+  const done = entries.filter((e) => isDoneStep(e.step.status));
+  const remaining = entries
+    .filter((e) => !isDoneStep(e.step.status))
+    .sort((a, b) => planGroup(a.step.status) - planGroup(b.step.status));
+  return (
+    <Section
+      title="待办清单"
+      accessory={
+        entries.length > 1 && (
+          <Sort
+            label="待办排列方式"
+            sequence={sequence}
+            change={setSequence}
+            chronological="计划顺序"
+          />
+        )
+      }
+    >
+      {entries.length === 0 ? (
+        <p className="wi-empty">这个任务还没有待办步骤</p>
+      ) : (
+        <>
+          <div className="wi-progress">
+            <progress
+              aria-label="待办进度"
+              value={done.length}
+              max={entries.length}
+            />
+            <span>
+              {done.length} / {entries.length}
+            </span>
+            <span>已完成</span>
           </div>
-        ) : null}
-      </Modal>
-      <Modal
-        open={agentsOpen}
-        onClose={() => setAgentsOpen(false)}
-        kicker="SUBAGENT TREE"
-        title={`子代理 · ${subagents.length} 个`}
-        size="lg"
-      >
-        <div className="agent-tree">
-          {subagents.map((agent) => (
-            <button
-              type="button"
-              className="rail-agent"
-              key={agent.id}
-              onClick={() => {
-                setAgentsOpen(false);
-                setAgentOpen(agent);
+          <Steps
+            entries={sequence ? entries : remaining}
+            ended={!isLiveTask(task.status)}
+          />
+          {!sequence && done.length > 0 && (
+            <details className="wi-completed">
+              <summary>
+                <ChevronRight size={12} />
+                <span>已完成</span>
+                <small>{done.length}</small>
+              </summary>
+              <Steps entries={done} ended={!isLiveTask(task.status)} />
+            </details>
+          )}
+        </>
+      )}
+    </Section>
+  );
+}
+
+function Agents({
+  runs,
+  task,
+  loaded,
+}: {
+  runs: SubagentRun[];
+  task: Task;
+  loaded: boolean;
+}) {
+  const [sequence, setSequence] = useState(false),
+    [busy, setBusy] = useState(false);
+  const refresh = useAppStore((s) => s.refreshTaskDetail);
+  const [reading, setReading] = useState<Set<string>>(() => new Set());
+  const sorted = sequence
+    ? [...runs].sort(
+        (a, b) =>
+          a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id),
+      )
+    : runs;
+  return (
+    <Section
+      title="子代理"
+      accessory={
+        runs.length > 1 && (
+          <Sort
+            label="子代理排列方式"
+            sequence={sequence}
+            change={setSequence}
+            chronological="启动顺序"
+          />
+        )
+      }
+    >
+      {!loaded ? (
+        <div className="wi-empty">
+          子代理记录尚未载入{" "}
+          <Button
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await refresh(task.id);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            刷新
+          </Button>
+        </div>
+      ) : !runs.length ? (
+        <p className="wi-empty">这个任务没有子代理记录</p>
+      ) : (
+        sorted.map((run) => {
+          const state = agentState(run, task.status);
+          const Icon =
+            run.role === "researcher"
+              ? Search
+              : run.role === "reviewer"
+                ? ScanEye
+                : GitBranch;
+          return (
+            <details
+              className="wi-agent"
+              key={run.id}
+              data-state={state}
+              onToggle={(e) => {
+                const open = e.currentTarget.open;
+                setReading((prev) => {
+                  const next = new Set(prev);
+                  if (open) next.add(run.id);
+                  else next.delete(run.id);
+                  return next;
+                });
               }}
             >
-              <span className="rail-agent-icon">
-                {agent.status === "running" ? (
-                  <Loader2
-                    size={11}
-                    style={{ animation: "spin .8s linear infinite" }}
-                  />
-                ) : agent.status === "completed" ? (
-                  <CheckCircle2 size={11} className="text-ok" />
-                ) : (
-                  <XCircle size={11} className="text-err" />
-                )}
-              </span>
-              <span className="rail-agent-copy">
-                <span className="role">
-                  <Bot size={9} /> {agent.role} · {agent.status}
+              <summary>
+                <span className="wi-avatar">
+                  <Icon size={17} />
                 </span>
-                <span className="task">{agent.task}</span>
-              </span>
-              <span className="rail-agent-meta">
-                {agent.rounds}R · {agent.toolCalls}T
-              </span>
-            </button>
+                <span className="wi-agent-titles">
+                  <strong data-i18n-skip>{run.task}</strong>
+                  <span>
+                    <span>{roles[run.role] || run.role || "子代理"}</span>
+                    <i aria-hidden="true">·</i>
+                    <span className="wi-state">
+                      {runLabels[state] || state}
+                    </span>
+                  </span>
+                </span>
+                <ChevronRight className="wi-chevron" size={13} />
+              </summary>
+              <div className="wi-agent-body">
+                <div className="wi-meta">
+                  {run.model && <code data-i18n-skip>{run.model}</code>}
+                  {(!isLiveTask(state) || run.rounds > 0) && (
+                    <span>{run.rounds} 轮</span>
+                  )}
+                  {(!isLiveTask(state) || run.toolCalls > 0) && (
+                    <span>{run.toolCalls} 次工具调用</span>
+                  )}
+                </div>
+                {run.error && (
+                  <p className="wi-error" data-i18n-skip>
+                    {run.error}
+                  </p>
+                )}
+                {run.report ? (
+                  <div className="wi-report">
+                    {reading.has(run.id) && <Markdown content={run.report} />}
+                  </div>
+                ) : (
+                  !run.error && (
+                    <p>
+                      {state === "running"
+                        ? "完成后将在这里显示报告"
+                        : "没有返回报告"}
+                    </p>
+                  )
+                )}
+              </div>
+            </details>
+          );
+        })
+      )}
+    </Section>
+  );
+}
+
+export function TaskRail({
+  task,
+  tasks,
+  runs,
+  loaded,
+}: {
+  task?: Task;
+  tasks: Task[];
+  runs: SubagentRun[];
+  loaded: boolean;
+}) {
+  const selectTask = useAppStore((s) => s.selectTask);
+  if (!task)
+    return (
+      <div className="wi-scroll">
+        <div className="wi-no-task">
+          <ListChecks size={23} />
+          <p>{tasks.length ? "选择要查看的任务" : "当前会话还没有任务"}</p>
+          {tasks.map((t) => (
+            <Button key={t.id} onClick={() => void selectTask(t.id)}>
+              <span data-i18n-skip>{t.title}</span>
+            </Button>
           ))}
         </div>
+      </div>
+    );
+  return (
+    <div className="wi-scroll">
+      <header className="wi-task">
+        <TaskStatusBadge status={task.status} />
+        <div>
+          <h2 data-i18n-skip>{task.title}</h2>
+          {tasks.length > 1 && (
+            <label className="wi-switch">
+              <ChevronDown size={16} />
+              <select
+                aria-label="切换任务"
+                value={task.id}
+                onChange={(e) => void selectTask(e.target.value)}
+              >
+                {tasks.map((t) => (
+                  <option key={t.id} value={t.id} data-i18n-skip>
+                    {t.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+      </header>
+      <Plan task={task} />
+      <Agents runs={runs} task={task} loaded={loaded} />
+    </div>
+  );
+}
+
+// The review action belongs with the change list and is always explicitly initiated.
+export function TaskReview({ task }: { task: Task }) {
+  const [open, setOpen] = useState(false),
+    [busy, setBusy] = useState(false);
+  const [report, setReport] = useState(""),
+    [error, setError] = useState("");
+  const review = async () => {
+    if (busy) return;
+    setBusy(true);
+    setOpen(true);
+    setReport("");
+    setError("");
+    try {
+      setReport(await api.reviewTask(task.id));
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <Button
+        size="sm"
+        onClick={() => (report || busy ? setOpen(true) : void review())}
+      >
+        AI 审查
+      </Button>
+      <Modal
+        open={open}
+        onClose={() => setOpen(false)}
+        title={task.title}
+        size="lg"
+        footer={
+          <Button disabled={busy} onClick={() => void review()}>
+            重新审查
+          </Button>
+        }
+      >
+        {busy ? (
+          <p>正在请求审查模型…</p>
+        ) : error ? (
+          <p className="wi-error">{error}</p>
+        ) : (
+          <Markdown content={report} />
+        )}
       </Modal>
     </>
   );

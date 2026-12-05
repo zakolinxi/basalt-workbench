@@ -847,9 +847,6 @@ async fn run_command_tool(
     if command.chars().count() > 8000 {
         return Err(AppError::msg("命令过长"));
     }
-    if let Some(reason) = crate::policy::dangerous_command_reason(&command, root) {
-        return Err(AppError::msg(reason));
-    }
     let cwd = if let Some(rel) = args.get("cwd").and_then(|v| v.as_str()) {
         let path = resolve_in_root(root, rel)?;
         if !path.is_dir() {
@@ -859,6 +856,9 @@ async fn run_command_tool(
     } else {
         root.to_path_buf()
     };
+    if let Some(reason) = crate::policy::dangerous_command_reason(&command, root, &cwd) {
+        return Err(AppError::msg(reason));
+    }
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(|v| v.as_u64())

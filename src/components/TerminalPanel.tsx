@@ -51,6 +51,20 @@ const DARK_THEME = {
   brightWhite: "#f0f0f2",
 };
 
+const LIGHT_THEME = {
+  background: "#faf9f5", foreground: "#323a34", cursor: "#305c50",
+  cursorAccent: "#ffffff", selectionBackground: "#a7bcaa80",
+  black: "#292b29", red: "#a13731", green: "#286343", yellow: "#785818",
+  blue: "#355d91", magenta: "#834d83", cyan: "#256a70", white: "#deded5",
+  brightBlack: "#686d61", brightRed: "#ae4436", brightGreen: "#357146",
+  brightYellow: "#88621c", brightBlue: "#3d6c9c", brightMagenta: "#875688",
+  brightCyan: "#2b7273", brightWhite: "#ffffff",
+};
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === "light" ? LIGHT_THEME : DARK_THEME;
+}
+
 function TerminalInstance({
   tab,
   active,
@@ -64,7 +78,6 @@ function TerminalInstance({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
-
   useEffect(() => {
     if (!hostRef.current) return;
     let disposed = false;
@@ -72,11 +85,12 @@ function TerminalInstance({
       fontFamily: '"Cascadia Code", "Cascadia Mono", Consolas, monospace',
       fontSize: 12.5,
       lineHeight: 1.3,
+      minimumContrastRatio: 4.5,
       cursorBlink: true,
       cursorStyle: "bar",
       scrollback: 12000,
       allowProposedApi: true,
-      theme: DARK_THEME,
+      theme: currentTheme(),
       convertEol: false,
     });
     const fit = new FitAddon();
@@ -94,7 +108,11 @@ function TerminalInstance({
         const dims = fit.proposeDimensions();
         if (dims && Number.isFinite(dims.cols) && Number.isFinite(dims.rows)) {
           void api
-            .terminalResize(tab.id, Math.max(2, dims.cols), Math.max(1, dims.rows))
+            .terminalResize(
+              tab.id,
+              Math.max(2, dims.cols),
+              Math.max(1, dims.rows),
+            )
             .catch(() => {});
         }
       } catch {
@@ -103,6 +121,13 @@ function TerminalInstance({
     };
     requestAnimationFrame(applyFit);
 
+    const themeObserver = new MutationObserver(() => {
+      term.options.theme = currentTheme();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-palette"],
+    });
     const observer = new ResizeObserver(() => {
       if (!disposed) applyFit();
     });
@@ -113,24 +138,28 @@ function TerminalInstance({
       void api.terminalWrite(tab.id, data).catch(() => {});
     });
 
-    const outputListener = listen<TerminalEvent>("basalt:terminal-output", (event) => {
-      if (event.payload.terminalId === tab.id) {
-        term.write(event.payload.data);
-      }
-    });
-    const exitListener = listen<{ terminalId: string; exitCode?: number | null }>(
-      "basalt:terminal-exit",
+    const outputListener = listen<TerminalEvent>(
+      "basalt:terminal-output",
       (event) => {
         if (event.payload.terminalId === tab.id) {
-          const code =
-            event.payload.exitCode === null || event.payload.exitCode === undefined
-              ? ""
-              : ` · exit ${event.payload.exitCode}`;
-          term.write(`\r\n\x1b[2m[进程已退出${code}]\x1b[0m\r\n`);
-          useAppStore.getState().markTerminalExit(tab.id);
+          term.write(event.payload.data);
         }
       },
     );
+    const exitListener = listen<{
+      terminalId: string;
+      exitCode?: number | null;
+    }>("basalt:terminal-exit", (event) => {
+      if (event.payload.terminalId === tab.id) {
+        const code =
+          event.payload.exitCode === null ||
+          event.payload.exitCode === undefined
+            ? ""
+            : ` · exit ${event.payload.exitCode}`;
+        term.write(`\r\n\x1b[2m[进程已退出${code}]\x1b[0m\r\n`);
+        useAppStore.getState().markTerminalExit(tab.id);
+      }
+    });
     let outputUnlisten: UnlistenFn | null = null;
     let exitUnlisten: UnlistenFn | null = null;
     void outputListener.then((fn) => {
@@ -190,6 +219,7 @@ function TerminalInstance({
       disposed = true;
       window.clearTimeout(redraw);
       observer.disconnect();
+      themeObserver.disconnect();
       window.removeEventListener("resize", applyFit);
       dataDisposable.dispose();
       outputUnlisten?.();
@@ -198,6 +228,7 @@ function TerminalInstance({
       term.dispose();
       termRef.current = null;
     };
+    // Terminal appearance follows theme tokens; preserve the live PTY while repainting xterm.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id]);
 
@@ -210,7 +241,12 @@ function TerminalInstance({
     }
   }, [active]);
 
-  return <div ref={hostRef} className={`terminal-instance ${active ? "" : "hidden"}`} />;
+  return (
+    <div
+      ref={hostRef}
+      className={`terminal-instance ${active ? "" : "hidden"}`}
+    />
+  );
 }
 
 export function TerminalPanel({ style }: { style?: CSSProperties }) {
@@ -225,7 +261,10 @@ export function TerminalPanel({ style }: { style?: CSSProperties }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [shellMenu, setShellMenu] = useState(false);
-  const menuRef = useClickOutside<HTMLDivElement>(() => setShellMenu(false), shellMenu);
+  const menuRef = useClickOutside<HTMLDivElement>(
+    () => setShellMenu(false),
+    shellMenu,
+  );
   const handles = useRef(new Map<string, TerminalHandle>());
 
   const activeHandle = activeTerminalId
@@ -262,7 +301,14 @@ export function TerminalPanel({ style }: { style?: CSSProperties }) {
             </span>
           </button>
         ))}
-        <div ref={menuRef} style={{ position: "relative", display: "flex", alignItems: "center" }}>
+        <div
+          ref={menuRef}
+          style={{
+            position: "relative",
+            display: "flex",
+            alignItems: "center",
+          }}
+        >
           <button
             className="icon-btn sm"
             title="新建终端"
@@ -278,9 +324,15 @@ export function TerminalPanel({ style }: { style?: CSSProperties }) {
             <ChevronDown size={11} />
           </button>
           {shellMenu ? (
-            <div className="menu" style={{ bottom: "calc(100% + 4px)", left: 0 }}>
+            <div
+              className="menu"
+              style={{ bottom: "calc(100% + 4px)", left: 0 }}
+            >
               <div className="menu-label">新终端</div>
-              <button className="menu-item" onClick={() => create("powershell")}>
+              <button
+                className="menu-item"
+                onClick={() => create("powershell")}
+              >
                 <TerminalSquare size={12} /> PowerShell
               </button>
               <button className="menu-item" onClick={() => create("cmd")}>
@@ -373,7 +425,10 @@ export function TerminalPanel({ style }: { style?: CSSProperties }) {
           <button className="btn xs" onClick={() => create()}>
             新建 PowerShell
           </button>
-          <span className="muted" style={{ textTransform: "none", letterSpacing: 0 }}>
+          <span
+            className="muted"
+            style={{ textTransform: "none", letterSpacing: 0 }}
+          >
             Agent 执行的命令会记录在对话中
           </span>
         </div>

@@ -76,7 +76,7 @@ Rust 测试覆盖：
 - Rail GitHub 入口：图标、悬浮提示与 opener 权限配置。
 - 输入框底部项目 / Git 分支状态栏；点击项目名切换工作区、添加目录；点击分支切换或新建分支。
 - 上下文占用条：系统提示 / 消息 / 工具 / 输入 / 剩余容量明细与实际 tokens 上限。
-- 自动接口选择：本地假服务同时提供 Chat/Responses；首次调用走 Chat，后台探测记录
+- 旧版自动接口选择（已被按需检测替代）：本地假服务同时提供 Chat/Responses；首次调用走 Chat，后台探测记录
   Responses，第二次调用实际命中 `/responses`；手动「检测接口」与持久化已验证。
 - 缓存统计：本地假服务的 Chat 流返回 `cached_tokens`，首轮显示 `152.3K tok ·
   缓存命中 98.3%`；后台切到 Responses 后第二轮累计为 `457K tok · 98.3%`、
@@ -92,7 +92,7 @@ Rust 测试覆盖：
   （124px / 828px）、仅三项并可显示全部 5 项，代码变更位于 TODO 下方。
 - 运行中状态：将任务置为 running 后确认统计条隐藏、底部显示「Agent 正在执行 / 停止」；
   清除运行指标后确认仍显示「继续」回退按钮。
-- 自定义下拉：设置页 10 个、供应商页 2 个、能力矩阵 8 个全部替换，原生 `select` 数量为 0；
+- 旧版自定义下拉：设置页 10 个、供应商页 2 个、能力矩阵 8 个全部替换，原生 `select` 数量为 0；
   语言、主题与能力状态下拉均可打开、选择与关闭，语言下拉切换后界面即时更新。
 - 会话缓存隔离：为两个会话写入不同 run_metrics 后切换查看，
   `Cache usage test` 显示 `305.6K tok · 98.3%`，`再看看` 显示 `3.3K tok · 86.7%`，
@@ -112,7 +112,9 @@ Rust 测试覆盖：
   `도구 실행 3회, 1회 실패`。English 模式下设置、供应商、图像主视图无残留中文 UI；
   用户内容（会话标题、模型输出、计划文本）保持原文。
 
-### 扩展、MCP 与故障恢复（2026-11-01）
+### 扩展、MCP 与故障恢复（2026-11-01，历史版本）
+
+以下是旧版本的记录。「安装后自动启用／刷新」已被移除，现行流程见[扩展中心](EXTENSIONS.md)。
 
 - 扩展页四个标签均可打开：Skills、MCP、插件包、工具注册表；界面、权限提示与统计数字正常。
 - 使用临时 Skill 文件夹验证安装、列表、启用状态、删除与工具注册表联动；
@@ -221,3 +223,50 @@ Android 使用固定 release 证书签名（`CN=Basalt`，SHA-256
 - 拒绝审批、取消运行任务、项目目录选择器、用户文件保存、终端交互输入、图像编辑的
   UI 自动化；这些路径已实现，但未纳入本次 13 步脚本。
 - 多个真实供应商之间的路由切换与自动能力验证（需要真实凭据）。
+
+## 当前接口路由回归检查
+
+- `npm test`：覆盖协议建议、本地与公网 URL、会话优先级、重名模型搜索、Agent 工具能力过滤。
+- `cargo test --manifest-path src-tauri/Cargo.toml providers::`：覆盖协议优先级、非流式响应结构；回环 HTTP 假服务检查 Chat 404 后尝试 Responses，401/429 后不再发送请求。无需云密钥。
+- 桌面手动验收：在同一 OpenAI 兼容供应商保存两个模型，只固定其中一个；通过 `/model` 切换，核对菜单来源。关闭再打开会话后，选择应保持；保存新的 Base URL 后不应显示旧地址的实测延迟。
+
+## 设置中心
+
+- `npm test` 覆盖草稿隔离、撤销、失败重试、同一客户端串行保存、跨用途模型选择及分类搜索。
+- `npm run test:settings-ui` 使用本机 Edge 在模拟 RPC 下操作真实 React 设置页。桌面与手机尺寸均检查搜索定位、权限不提前生效、保存失败恢复、端口轮询不打断编辑。不连接真实供应商或开启真实网关。其他 Chromium 可通过 `CHROMIUM_PATH` 指定可执行文件。
+- `npm run test:settings-ui -- --screenshots` 更新 `docs/screenshots/settings-center.png`、`settings-mobile.png`。
+
+## 对话工作台
+
+`npm run test:conversation-ui` 在桌面和手机视口使用模拟 RPC 验证项目菜单、会话筛选、快捷草稿、思考菜单的键盘操作与显示边界、会话审批隔离及计划展开。追加 `-- --screenshots` 输出桌面与手机会话示例图；该测试不发送实际模型请求。
+
+## 供应商配置与目录读取
+
+- `npm run test:providers-ui`：复用桌面、手机视口测试器。在页面内替换传输，保留真实 `api → bridge → POST /api/rpc` 调用及参数检查。不连接供应商，不使用真实凭据。
+- 检查模板复制、必填项和 JSON 的错误焦点、未保存改动与取消离开、保存后才允许读取、慢请求切换、401 修复入口、空目录和返回工作台。`-- --screenshots` 更新两张供应商页面示例图。
+- 原生目录解析用例：`cargo test --manifest-path src-tauri/Cargo.toml catalog_requires_the_protocols_list_envelope`。不要以成功的 UI 模拟测试代替原生适配器或真实供应商验证。
+
+## 统一侧栏
+
+`npm run test:sidebar-ui` 使用实际侧栏组件检查桌面与窄屏布局、折叠、键盘调宽、置顶、离页确认、移动抽屉和嵌套删除确认。`npm run preview:sidebar` 生成可直接用浏览器打开的 `preview/sidebar.html`（示例数据、独立预览，不读取真实项目或凭据）。
+
+## 多协议网关路由
+
+- `src-tauri/src/providers/routing.rs` 可独立以 `rustc --edition=2021 --test` 验证模型边界、允许的协议和优先级，无第三方依赖。
+- `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` 包含数据库迁移、回环服务校验原始模型 ID / 鉴权头 / 路径、拒绝跨源重定向以及手动探测回退边界。Windows GNU 若测试程序缺少 Common Controls v6 清单，需要为测试宿主附上清单，并将 WebView2Loader.dll 放在可加载位置。
+- `npm run test:providers-ui` 覆盖声明网关协议、保存和零供应商请求预览。真实云账户配额、服务商特有别名和网关支持的协议仍需用户在自己的配置上验证。
+
+本轮验证（2026-12-05，Windows x64）：70 个前端单元测试、91 个 Rust 库测试全部通过；供应商配置与对话工作台在两种视口的浏览器测试通过。Windows 预览包使用 `npm run build` 后执行 `cargo build --locked --release --manifest-path src-tauri/Cargo.toml --bin basalt --features tauri/custom-protocol`，不依赖 Vite 开发服务器。解压后的 `--explain-gateway` 用四种模型 ID 做离线验收；未用真实云密钥测试，也未覆盖原 `release/` 目录。
+
+## 命令判断、审批与配色
+
+- Rust `policy::tests` 使用纯文本判定用例，不执行测试用的危险命令。覆盖默认/完全访问两种模式、常见 Git 显示与修改、文本查找、项目脚本、管道、解释器、带空格的绝对路径和不可覆盖的拒绝规则。
+- `npm run test:approval-ui -- --screenshots` 在真实浏览器的桌面/手机视口操作实际审批组件，检查单次提交、拒绝、完整详情、网络失败重试和过期；模拟 RPC，不触发系统操作。检查 7 套配色 × 深浅两种模式下，审批按钮、说明和模型标识的实际前景/背景对比度（目标至少 4.5:1），两种按钮的两个维度至少 44 CSS px；此检查不代表整个应用通过无障碍认证。
+- 设计复用了之前的 [参考与取舍](PROVIDER_UI_REVIEW.md)：明确说明操作及作用范围、原生详情对话框、易触达按钮，和真实浏览器验收。审批状态保持独立的语义色；不使用淡入灰色的全页文字/背景交叉过渡，尊重系统减少动效选项。
+
+## 扩展中心（2026-12-05）
+
+- `npm test` 包含扩展筛选、归属、状态和 HTTP 概览脱敏的单元测试。
+- `npm run test:extensions-ui -- --screenshots`：使用真实扩展页和模拟 IPC，验证桌面、窄屏、停用说明、导入取消、清单改变、组件归属、缓存失效与局部失败；工具测试弹窗仅在参数有效且点击「运行调用」后向模拟服务发起一次调用。不会启动外部 MCP 服务。
+- Rust 库测试覆盖受限文件复制、Skill 前置元数据、同名启用和读取、插件预览摘要、默认权限与注册表查询。
+- 从便携包解压后，可用 `Basalt.exe --inspect-extension skill|plugin 路径` 对自己的本地清单做只读检查（`skill` 与 `plugin` 二选一），无需打开桌面应用。

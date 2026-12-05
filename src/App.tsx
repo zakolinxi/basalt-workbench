@@ -103,10 +103,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!booted || bootError) return;
     applyTheme(theme);
     if (theme !== "system") return;
     return watchSystemTheme(() => applyTheme("system"));
-  }, [theme]);
+  }, [booted, bootError, theme]);
 
   useEffect(() => {
     applyPalette(palette);
@@ -140,10 +141,10 @@ export default function App() {
     if (isDesktop()) return;
     if (!window.matchMedia("(max-width: 820px)").matches) return;
     const current = useAppStore.getState().layout;
-    if (current.sidebarCollapsed && current.rightCollapsed && current.terminalCollapsed) {
+    if (current.rightCollapsed && current.terminalCollapsed) {
       return;
     }
-    setLayout({ sidebarCollapsed: true, rightCollapsed: true, terminalCollapsed: true });
+    setLayout({rightCollapsed:true, terminalCollapsed:true});
   }, [setLayout]);
 
   if (!paired) {

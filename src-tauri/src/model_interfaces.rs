@@ -227,36 +227,6 @@ pub fn profile(model: &str) -> Option<ModelInterfaceProfile> {
     None
 }
 
-fn is_openai_protocol(protocol: &str) -> bool {
-    matches!(protocol, "openai_chat" | "openai_responses")
-}
-
-pub fn protocol_candidates(provider_protocol: &str, model: &str) -> Vec<String> {
-    if !is_openai_protocol(provider_protocol) {
-        return vec![provider_protocol.to_string()];
-    }
-    let mut candidates = Vec::new();
-    if let Some(profile) = profile(model) {
-        for protocol in std::iter::once(profile.recommended_protocol)
-            .chain(profile.fallback_protocols)
-        {
-            if is_openai_protocol(&protocol) && !candidates.contains(&protocol) {
-                candidates.push(protocol);
-            }
-        }
-    }
-    for protocol in [
-        provider_protocol.to_string(),
-        "openai_responses".to_string(),
-        "openai_chat".to_string(),
-    ] {
-        if is_openai_protocol(&protocol) && !candidates.contains(&protocol) {
-            candidates.push(protocol);
-        }
-    }
-    candidates
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,21 +248,6 @@ mod tests {
         assert_eq!(
             profile("gemini-4-argon").unwrap().recommended_protocol,
             "gemini"
-        );
-    }
-
-    #[test]
-    fn restricts_candidates_to_provider_family() {
-        let openai = protocol_candidates("openai_chat", "gpt-6-astra");
-        assert_eq!(openai.first().map(String::as_str), Some("openai_responses"));
-        assert!(openai.contains(&"openai_chat".to_string()));
-        assert_eq!(
-            protocol_candidates("anthropic", "claude-opus-5-5"),
-            vec!["anthropic".to_string()]
-        );
-        assert_eq!(
-            protocol_candidates("ollama", "deepseek-v4-flash"),
-            vec!["ollama".to_string()]
         );
     }
 }

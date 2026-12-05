@@ -4,6 +4,8 @@ use serde::Serialize;
 pub enum AppError {
     #[error("{0}")]
     Msg(String),
+    #[error("返回格式不符合 {0} 协议，请检查端点与模型 ID")]
+    ProtocolMismatch(&'static str),
     #[error("数据库错误：{0}")]
     Db(#[from] rusqlite::Error),
     #[error("文件系统错误：{0}")]
@@ -11,7 +13,7 @@ pub enum AppError {
     #[error("网络请求失败：{0}")]
     Http(#[from] reqwest::Error),
     #[error("{message}")]
-    HttpStatus { status: u16, message: String },
+    HttpStatus { status: u16, message: String, probe_alternate: bool },
     #[error("数据解析失败：{0}")]
     Json(#[from] serde_json::Error),
     #[error("密钥存储错误：{0}")]
@@ -105,7 +107,19 @@ pub fn http_status_error(status: reqwest::StatusCode, body: &str) -> AppError {
     } else {
         format!("{friendly}：{snippet}")
     };
+    // Never infer protocol support from arbitrary prose. Respect account/model failures,
+    // even when a gateway represents them using the same 404 as a missing endpoint.
+    let payload = serde_json::from_str::<serde_json::Value>(body).ok();
+    let code = payload.as_ref().and_then(|v| v.pointer("/error/code").and_then(|c| c.as_str())
+        .or_else(||v.pointer("/error/type").and_then(|c|c.as_str())));
+    let probe_alternate = match (status.as_u16(), code) {
+        (_, Some("model_not_found" | "permission_denied" | "invalid_api_key" | "insufficient_quota" | "rate_limit_exceeded")) => false,
+        (404 | 405 | 415 | 501, _) => true,
+        (400 | 422, Some("unsupported_endpoint" | "unsupported_protocol")) => true,
+        _ => false,
+    };
     AppError::HttpStatus {
+        probe_alternate,
         status: status.as_u16(),
         message,
     }

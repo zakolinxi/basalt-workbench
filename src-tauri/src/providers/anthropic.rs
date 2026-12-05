@@ -204,21 +204,19 @@ impl ChatAdapter for AnthropicAdapter {
         let response = ensure_ok(builder.send().await?).await?;
         let value: Value = response.json().await?;
         let mut models = Vec::new();
-        if let Some(items) = value.get("data").and_then(|v| v.as_array()) {
-            for item in items {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                    models.push(DiscoveredModel {
-                        id: id.to_string(),
-                        name: item
-                            .get("display_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(id)
-                            .to_string(),
-                        context_length: item
-                            .get("context_window")
-                            .and_then(|v| v.as_u64()),
-                    });
-                }
+        for item in super::http::catalog_items(&value, "data", false)? {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                models.push(DiscoveredModel {
+                    id: id.to_string(),
+                    name: item
+                        .get("display_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id)
+                        .to_string(),
+                    context_length: item
+                        .get("context_window")
+                        .and_then(|v| v.as_u64()),
+                });
             }
         }
         Ok(models)
@@ -235,7 +233,7 @@ impl ChatAdapter for AnthropicAdapter {
         if !rt.has_key() {
             return Err(AppError::msg("Anthropic 需要 API Key"));
         }
-        let url = rt.endpoint("messages")?;
+        let url = rt.chat_endpoint("anthropic", &req.model)?;
         let stream = rt.provider.stream;
         let (system, mut messages) = convert_messages(&req.messages);
         if req.cache_prompt {
@@ -326,9 +324,7 @@ impl ChatAdapter for AnthropicAdapter {
 
         if !stream {
             let value: Value = response.json().await?;
-            if let Some(error) = value.get("error") {
-                return Err(AppError::Msg(format!("供应商返回错误：{error}")));
-            }
+            super::http::validate_chat_response("anthropic", &value)?;
             if let Some(blocks) = value.get("content").and_then(|v| v.as_array()) {
                 let mut tool_index = 0usize;
                 for block in blocks {

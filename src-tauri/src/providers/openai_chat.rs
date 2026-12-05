@@ -117,12 +117,7 @@ impl ChatAdapter for OpenAiChatAdapter {
         let builder = with_bearer(request(client, reqwest::Method::GET, &url, rt), rt);
         let response = ensure_ok(builder.send().await?).await?;
         let value: Value = response.json().await?;
-        let items = value
-            .get("data")
-            .and_then(|v| v.as_array())
-            .or_else(|| value.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let items = super::http::catalog_items(&value, "data", true)?;
         let mut models = Vec::new();
         for item in items {
             let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
@@ -156,7 +151,7 @@ impl ChatAdapter for OpenAiChatAdapter {
         emit: &UnboundedSender<ProviderEvent>,
         cancel: &CancellationToken,
     ) -> AppResult<()> {
-        let url = rt.endpoint("chat/completions")?;
+        let url = rt.chat_endpoint("openai_chat", &req.model)?;
         let stream = rt.provider.stream;
         let mut body = json!({
             "model": req.model,
@@ -172,7 +167,8 @@ impl ChatAdapter for OpenAiChatAdapter {
             body["tool_choice"] = json!("auto");
         }
         if let Some(max_tokens) = req.max_tokens {
-            body["max_tokens"] = json!(max_tokens);
+            let new_budget = super::routing::prefers_responses(&req.model);
+            body[if new_budget { "max_completion_tokens" } else { "max_tokens" }] = json!(max_tokens);
         }
         if let Some(temperature) = req.temperature {
             body["temperature"] = json!(temperature);
@@ -270,9 +266,7 @@ impl ChatAdapter for OpenAiChatAdapter {
 
         if !stream {
             let value: Value = response.json().await?;
-            if let Some(error) = value.get("error") {
-                return Err(AppError::Msg(format!("供应商返回错误：{error}")));
-            }
+            super::http::validate_chat_response("openai_chat", &value)?;
             let choice = value
                 .get("choices")
                 .and_then(|v| v.as_array())
@@ -329,7 +323,7 @@ impl ChatAdapter for OpenAiChatAdapter {
             let Some(value) = parse_data_json(line) else {
                 return Ok(false);
             };
-            if let Some(error) = value.get("error") {
+            if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
                 return Err(AppError::Msg(format!("供应商流式错误：{error}")));
             }
             if let Some(choices) = value.get("choices").and_then(|v| v.as_array()) {

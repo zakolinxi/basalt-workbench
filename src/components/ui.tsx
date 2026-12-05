@@ -397,10 +397,12 @@ export function TaskStatusBadge({ status }: { status: TaskStatus | string }) {
 }
 
 export function Switch({
+  label,
   checked,
   onChange,
   disabled,
 }: {
+  label?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
@@ -409,6 +411,7 @@ export function Switch({
     <button
       type="button"
       role="switch"
+      aria-label={label}
       aria-checked={checked}
       className={clsx("switch", checked && "on")}
       onClick={() => !disabled && onChange(!checked)}

@@ -10,6 +10,7 @@ import type {
   GitStatus,
   ImageCapabilities,
   ImageGeneration,
+  ExtensionPreview,
   InstalledPlugin,
   McpServer,
   McpServerInput,
@@ -62,8 +63,8 @@ export const api = {
     invoke<ProviderTestResult>("provider_test", { providerId }),
   providerBalance: (providerId: string) =>
     invoke<ProviderBalance | null>("provider_balance", { providerId }),
-  providerEndpoints: (providerId: string) =>
-    invoke<ModelEndpointView[]>("provider_model_endpoints", { providerId }),
+  providerEndpoints: (providerId: string, model?: string) =>
+    invoke<ModelEndpointView[]>("provider_model_endpoints", { providerId, model }),
   providerDetectModel: (providerId: string, model: string) =>
     invoke<ModelEndpointView>("provider_detect_model", { providerId, model }),
   providerSetEnabled: (providerId: string, enabled: boolean) =>
@@ -114,7 +115,9 @@ export const api = {
     invoke<GitStatus>("git_restore_file", { projectId, path }),
 
   skillList: () => invoke<Skill[]>("skill_list"),
-  skillInstall: (path: string) => invoke<Skill>("skill_install", { path }),
+  extensionPreview:(kind:"skill"|"plugin",path:string)=>invoke<ExtensionPreview>("extension_preview",{kind,path}),
+  skillInspect:(skillId:string)=>invoke<ExtensionPreview>("skill_inspect",{skillId}),
+  skillInstall: (path: string, expectedDigest:string) => invoke<Skill>("skill_install", { path,expectedDigest }),
   skillSetEnabled: (skillId: string, enabled: boolean) =>
     invoke<Skill>("skill_set_enabled", { skillId, enabled }),
   skillDelete: (skillId: string) => invoke<void>("skill_delete", { skillId }),
@@ -143,8 +146,8 @@ export const api = {
 
   toolRegistry: () => invoke<ToolInfo[]>("tool_registry"),
   pluginList: () => invoke<InstalledPlugin[]>("plugin_list"),
-  pluginInstall: (path: string) =>
-    invoke<InstalledPlugin>("plugin_install", { path }),
+  pluginInstall: (path: string, expectedDigest:string) =>
+    invoke<InstalledPlugin>("plugin_install", { path,expectedDigest }),
   pluginUninstall: (pluginId: string) =>
     invoke<void>("plugin_uninstall", { pluginId }),
 

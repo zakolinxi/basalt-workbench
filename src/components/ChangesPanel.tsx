@@ -26,7 +26,7 @@ function changeTone(status: string): "ok" | "warn" | "err" | undefined {
 }
 
 export function ChangesPanel() {
-  const changes = useAppStore((state) => state.changes);
+  const allChanges = useAppStore((state) => state.changes);
   const git = useAppStore((state) => state.projectGit);
   const tasks = useAppStore((state) => state.tasks);
   const activeTaskId = useAppStore((state) => state.activeTaskId);
@@ -56,7 +56,8 @@ export function ChangesPanel() {
   } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
-  const task = tasks.find((item) => item.id === activeTaskId);
+  const changes = allChanges.filter(c => c.projectId === projectId && (!activeTaskId || c.taskId === activeTaskId));
+  const task = tasks.find((item) => item.id === activeTaskId && item.projectId === projectId);
 
   const handle = async (
     change: Change,

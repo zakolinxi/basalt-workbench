@@ -26,15 +26,7 @@ fn headers(builder: reqwest::RequestBuilder, rt: &ProviderRuntime) -> AppResult<
 }
 
 fn model_path(model: &str) -> AppResult<String> {
-    let model = model.trim().trim_start_matches("models/");
-    if model.is_empty()
-        || !model
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(AppError::msg("模型 ID 包含无效字符"));
-    }
-    Ok(model.to_string())
+    super::routing::gemini_id(model).map(String::from).ok_or_else(||AppError::msg("模型 ID 包含无效字符"))
 }
 
 fn sanitize_schema(value: &Value) -> Value {
@@ -209,22 +201,20 @@ impl ChatAdapter for GeminiAdapter {
         let response = ensure_ok(builder.send().await?).await?;
         let value: Value = response.json().await?;
         let mut models = Vec::new();
-        if let Some(items) = value.get("models").and_then(|v| v.as_array()) {
-            for item in items {
-                let Some(full_name) = item.get("name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let id = full_name.trim_start_matches("models/").to_string();
-                models.push(DiscoveredModel {
-                    id: id.clone(),
-                    name: item
-                        .get("displayName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&id)
-                        .to_string(),
-                    context_length: item.get("inputTokenLimit").and_then(|v| v.as_u64()),
-                });
-            }
+        for item in super::http::catalog_items(&value, "models", false)? {
+            let Some(full_name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let id = full_name.trim_start_matches("models/").to_string();
+            models.push(DiscoveredModel {
+                id: id.clone(),
+                name: item
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&id)
+                    .to_string(),
+                context_length: item.get("inputTokenLimit").and_then(|v| v.as_u64()),
+            });
         }
         Ok(models)
     }
@@ -239,12 +229,7 @@ impl ChatAdapter for GeminiAdapter {
     ) -> AppResult<()> {
         let model = model_path(&req.model)?;
         let stream = rt.provider.stream;
-        let method = if stream {
-            format!("models/{model}:streamGenerateContent?alt=sse")
-        } else {
-            format!("models/{model}:generateContent")
-        };
-        let url = rt.endpoint(&method)?;
+        let url = rt.chat_endpoint("gemini", &req.model)?;
         let (system, contents) = convert_messages(&req.messages);
         let mut generation_config = json!({});
         if let Some(max_tokens) = req.max_tokens {
@@ -301,9 +286,7 @@ impl ChatAdapter for GeminiAdapter {
 
         if !stream {
             let value: Value = response.json().await?;
-            if let Some(error) = value.get("error") {
-                return Err(AppError::Msg(format!("Gemini 返回错误：{error}")));
-            }
+            super::http::validate_chat_response("gemini", &value)?;
             let candidate = value
                 .get("candidates")
                 .and_then(|v| v.as_array())

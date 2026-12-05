@@ -1,7 +1,9 @@
 import { create } from "zustand";
+import { sessionTask } from "./conversations";
+import { composerRoute } from "./modelPicker";
 import { api, errorMessage } from "./api";
 import { applyCornerStyle, applyPalette, applyTheme, loadCornerStyle } from "./theme";
-import { approvalPatch } from "./permissions";
+import { firstDraftProblem, editDraft, preferencesOf, settingsWithDraft, type PreferenceDraft } from "./preferences";
 import type {
   ApprovalMode,
   ApprovalRequest,
@@ -14,7 +16,6 @@ import type {
   GitStatus,
   ImageEvent,
   ImageGeneration,
-  Language,
   Message,
   OpenFileState,
   Project,
@@ -30,7 +31,6 @@ import type {
   TaskStatus,
   TerminalTab,
   ThemeMode,
-  ThemePalette,
   Toast,
 } from "./types";
 
@@ -43,7 +43,15 @@ export interface LayoutState {
   terminalCollapsed: boolean;
 }
 
-type View = "workbench" | "providers" | "images" | "extensions" | "settings";
+export type View = "workbench" | "providers" | "images" | "extensions" | "settings";
+
+// A mounted editor may confirm a navigation without putting credentials or drafts in the store.
+let exitGuard: { view: View; request: (proceed: () => void) => void } | undefined;
+export function guardViewExit(view: View, request: (proceed: () => void) => void) {
+  const guard = { view, request };
+  exitGuard = guard;
+  return () => { if (exitGuard === guard) exitGuard = undefined; };
+}
 
 interface ActiveChat {
   requestId: string;
@@ -59,10 +67,13 @@ export interface SendInput {
   reasoningEffort?: ReasoningEffort;
 }
 
+export type RightTab = "plan" | "changes" | "code" | "diff";
+
 interface AppStore {
   booted: boolean;
   bootError: string | null;
   view: View;
+  workspaceDrawerOpen: boolean;
   appVersion: string;
   dataDir: string;
   settings: Settings;
@@ -86,7 +97,7 @@ interface AppStore {
   changes: Change[];
   openFile: OpenFileState | null;
   diff: DiffState | null;
-  rightTab: "code" | "changes" | "diff";
+  rightTab: RightTab;
   terminals: TerminalTab[];
   activeTerminalId: string | null;
   imageHistory: ImageGeneration[];
@@ -95,17 +106,19 @@ interface AppStore {
   layout: LayoutState;
 
   boot: () => Promise<void>;
-  setView: (view: View) => void;
+  setView: (view: View, onEntered?: () => void) => void;
+  setWorkspaceDrawer: (open: boolean) => void;
   notify: (kind: Toast["kind"], title: string, message?: string) => void;
   dismissToast: (id: string) => void;
   setLayout: (patch: Partial<LayoutState>) => void;
   setTheme: (theme: ThemeMode) => Promise<void>;
-  setPalette: (palette: ThemePalette) => Promise<void>;
-  setLanguage: (language: Language) => Promise<void>;
-  setCornerStyle: (style: CornerStyle) => void;
   setApprovalMode: (mode: ApprovalMode) => Promise<void>;
-  updateSettings: (patch: Partial<Settings>) => void;
-  saveSettings: () => Promise<void>;
+  preferenceDraft: PreferenceDraft;
+  savingPreferences: boolean;
+  preferenceError: string | null;
+  editPreferences: (patch: PreferenceDraft) => void;
+  discardPreferences: () => void;
+  savePreferences: () => Promise<void>;
   refreshProviders: () => Promise<void>;
   refreshProjects: () => Promise<void>;
   refreshSessions: () => Promise<void>;
@@ -131,7 +144,7 @@ interface AppStore {
   refreshTaskDetail: (taskId: string) => Promise<void>;
   stopTask: (taskId: string) => Promise<void>;
   deleteTask: (taskId: string) => Promise<void>;
-  resolveApproval: (callId: string, approved: boolean) => Promise<void>;
+  resolveApproval: (callId: string, approved: boolean) => Promise<"resolved"|"expired"|"error">;
   refreshChanges: () => Promise<void>;
   refreshGit: () => Promise<void>;
   openFileAt: (path: string) => Promise<void>;
@@ -140,7 +153,7 @@ interface AppStore {
   openTaskChangeDiff: (change: Change) => Promise<void>;
   openGitDiff: (path: string) => Promise<void>;
   setDiff: (diff: DiffState | null) => void;
-  setRightTab: (tab: "code" | "changes" | "diff") => void;
+  setRightTab: (tab: RightTab) => void;
   setRightCollapsed: (collapsed: boolean) => void;
   resolveChange: (changeId: string, action: "accept" | "revert", force?: boolean) => Promise<void>;
   newTerminal: (shell?: string) => Promise<void>;
@@ -279,16 +292,46 @@ function deriveApprovals(detail: TaskDetail): ApprovalRequest[] {
   return [...required.values()];
 }
 
+// Serialize optimistic effort changes per session so slow responses cannot restore an older choice.
+const effortWrites = new Map<string, {confirmed: Session["reasoningEffort"]; tail: Promise<void>; revision:number}>();
 let changesTimer: ReturnType<typeof setTimeout> | null = null;
 let bootStarted = false;
 let pendingSessionCreation:
   | { key: string; promise: Promise<Session | null> }
   | null = null;
 
+// Settings RPCs replace the complete document. All writers in this client share
+// one queue; apply only the requested edits on top of the latest desktop values.
+let preferenceWrites: Promise<void> = Promise.resolve();
+function persistPreferences(patch: PreferenceDraft): Promise<void> {
+  const task = preferenceWrites.then(async () => {
+    const { cornerStyle, ...remote } = patch;
+    let saved = useAppStore.getState().settings;
+    if (Object.keys(remote).length) {
+      const latest = await api.settingsGet();
+      saved = await api.settingsSet(settingsWithDraft(latest, remote));
+    }
+    const corner = cornerStyle ?? useAppStore.getState().cornerStyle;
+    if (cornerStyle) applyCornerStyle(cornerStyle);
+    useAppStore.setState((state) => ({
+      settings: saved,
+      cornerStyle: corner,
+      preferenceDraft: editDraft(
+        preferencesOf(saved, corner),
+        state.preferenceDraft,
+        {},
+      ),
+    }));
+  });
+  preferenceWrites = task.catch(() => {}); // A failed request must not block the next save.
+  return task;
+}
+
 export const useAppStore = create<AppStore>((set, get) => ({
   booted: false,
   bootError: null,
   view: "workbench",
+  workspaceDrawerOpen: false,
   appVersion: "",
   dataDir: "",
   settings: defaultSettings,
@@ -312,7 +355,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   changes: [],
   openFile: null,
   diff: null,
-  rightTab: "code",
+  rightTab: "plan",
   terminals: [],
   activeTerminalId: null,
   imageHistory: [],
@@ -322,14 +365,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   notify: (kind, title, message) => {
     const id = crypto.randomUUID();
-    set((state) => ({ toasts: [...state.toasts.slice(-4), { id, kind, title, message }] }));
+    set((state) => ({
+      toasts: [...state.toasts.slice(-4), { id, kind, title, message }],
+    }));
     setTimeout(() => get().dismissToast(id), 6500);
   },
 
   dismissToast: (id) =>
-    set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) })),
+    set((state) => ({
+      toasts: state.toasts.filter((toast) => toast.id !== id),
+    })),
 
-  setView: (view) => set({ view }),
+  setWorkspaceDrawer: (open) => set({workspaceDrawerOpen:open}),
+  setView: (view, onEntered) => {
+    if (view === get().view) { onEntered?.(); return; }
+    const go = () => { set({ view, workspaceDrawerOpen:false }); onEntered?.(); };
+    if (exitGuard?.view === get().view) exitGuard.request(go); else go();
+  },
 
   setLayout: (patch) => {
     const layout = { ...get().layout, ...patch };
@@ -346,7 +398,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       applyPalette(data.settings.palette);
       const lastProject = localStorage.getItem(PROJECT_KEY);
       const project =
-        data.projects.find((item) => item.id === lastProject) ?? data.projects[0] ?? null;
+        data.projects.find((item) => item.id === lastProject) ??
+        data.projects[0] ??
+        null;
       const projectSessions = data.sessions.filter(
         (session) => session.projectId === project?.id,
       );
@@ -378,77 +432,56 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setTheme: async (theme) => {
-    const settings = { ...get().settings, theme };
-    applyTheme(theme);
-    set({ settings });
     try {
-      await api.settingsSet(settings);
+      await persistPreferences({ theme });
     } catch (error) {
       get().notify("error", "主题设置保存失败", errorMessage(error));
     }
   },
-
-  setPalette: async (palette) => {
-    const previous = get().settings;
-    if (previous.palette === palette) return;
-    const settings = { ...previous, palette };
-    applyPalette(palette);
-    set({ settings });
+  setApprovalMode: async (approval) => {
     try {
-      const saved = await api.settingsSet(settings);
-      set({ settings: saved });
+      await persistPreferences({ approval });
     } catch (error) {
-      applyPalette(previous.palette);
-      set({ settings: previous });
-      get().notify("error", "配色保存失败", errorMessage(error));
-    }
-  },
-
-  setLanguage: async (language) => {
-    const previous = get().settings;
-    if (previous.language === language) return;
-    const settings = { ...previous, language };
-    set({ settings });
-    try {
-      const saved = await api.settingsSet(settings);
-      set({ settings: saved });
-    } catch (error) {
-      set({ settings: previous });
-      get().notify("error", "语言设置保存失败", errorMessage(error));
-    }
-  },
-
-  setCornerStyle: (cornerStyle) => {
-    applyCornerStyle(cornerStyle);
-    set({ cornerStyle });
-  },
-
-  setApprovalMode: async (mode) => {
-    const previous = get().settings;
-    const settings = { ...previous, ...approvalPatch(mode) };
-    set({ settings });
-    try {
-      const saved = await api.settingsSet(settings);
-      set({ settings: saved });
-    } catch (error) {
-      // Never leave the UI claiming a looser/tighter policy than the backend.
-      set({ settings: previous });
       get().notify("error", "审批策略保存失败", errorMessage(error));
     }
   },
-
-  updateSettings: (patch) => set({ settings: { ...get().settings, ...patch } }),
-
-  saveSettings: async () => {
+  preferenceDraft: {},
+  savingPreferences: false,
+  preferenceError: null,
+  editPreferences: (patch) =>
+    set((s) =>
+      s.savingPreferences
+        ? s
+        : {
+            preferenceDraft: editDraft(
+              preferencesOf(s.settings, s.cornerStyle),
+              s.preferenceDraft,
+              patch,
+            ),
+            preferenceError: null,
+          },
+    ),
+  discardPreferences: () => {
+    if (!get().savingPreferences)
+      set({ preferenceDraft: {}, preferenceError: null });
+  },
+  savePreferences: async () => {
+    const { preferenceDraft, providers, savingPreferences } = get();
+    if (savingPreferences || !Object.keys(preferenceDraft).length) return;
+    const issue = firstDraftProblem(preferenceDraft, providers);
+    if (issue) {
+      set({ preferenceError: issue.message });
+      return;
+    }
+    set({ savingPreferences: true, preferenceError: null });
     try {
-      const saved = await api.settingsSet(get().settings);
-      set({ settings: saved });
-      applyTheme(saved.theme);
-      applyPalette(saved.palette);
+      await persistPreferences(preferenceDraft);
+      set({ preferenceDraft: {} });
       get().notify("success", "设置已保存");
     } catch (error) {
-      get().notify("error", "设置保存失败", errorMessage(error));
-      throw error;
+      set({ preferenceError: errorMessage(error) });
+    } finally {
+      set({ savingPreferences: false });
     }
   },
 
@@ -491,7 +524,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
       currentProjectId: projectId,
       currentSessionId: null,
       messages: [],
-      streams: {},
       activeTaskId: null,
       changes: [],
       projectGit: null,
@@ -501,6 +533,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     localStorage.setItem(PROJECT_KEY, projectId);
     void api.projectOpen(projectId);
     await get().refreshGit();
+    if (get().currentProjectId !== projectId || get().currentSessionId) return;
     const session = get().sessions.find((item) => item.projectId === projectId);
     if (session) {
       await get().selectSession(session.id);
@@ -545,12 +578,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return pendingSessionCreation.promise;
     }
     const promise = (async () => {
-      const route = get().settings.routing.chat;
       try {
         const session = await api.sessionCreate({
           projectId: targetProject ?? null,
-          providerId: route.providerId || null,
-          model: route.model || null,
           mode: "agent",
         });
         set((state) => ({ sessions: [session, ...state.sessions] }));
@@ -575,13 +605,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const session = get().sessions.find((item) => item.id === sessionId);
     if (!session) return;
     const projectId = session.projectId ?? get().currentProjectId;
-    const tasks = get().tasks.filter((task) => task.sessionId === sessionId);
-    const latest = tasks[0] ?? null;
+    const latest = sessionTask(get().tasks, sessionId);
     set({
       currentSessionId: sessionId,
       currentProjectId: projectId,
       messages: [],
-      streams: {},
       activeTaskId: latest?.id ?? null,
       diff: null,
     });
@@ -592,9 +620,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch (error) {
       get().notify("error", "会话消息加载失败", errorMessage(error));
     }
+    if (get().currentSessionId !== sessionId) return;
     if (projectId) void get().refreshGit();
     if (latest) {
-      await Promise.all([get().refreshTaskDetail(latest.id), get().refreshChanges()]);
+      await Promise.all([
+        get().refreshTaskDetail(latest.id),
+        get().refreshChanges(),
+      ]);
     } else {
       await get().refreshChanges();
     }
@@ -631,7 +663,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((state) => ({
       sessions: state.sessions.map((session) =>
         session.id === sessionId
-          ? { ...session, providerId, model, updatedAt: new Date().toISOString() }
+          ? {
+              ...session,
+              providerId,
+              model,
+              updatedAt: new Date().toISOString(),
+            }
           : session,
       ),
     }));
@@ -645,6 +682,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   updateSessionReasoning: async (effort) => {
     const sessionId = get().currentSessionId;
     if (!sessionId) return;
+    const current = get().sessions.find(s=>s.id===sessionId);
+    if (!current) return;
+    const queue = effortWrites.get(sessionId) ?? {confirmed:current.reasoningEffort, tail:Promise.resolve(), revision:0};
+    effortWrites.set(sessionId,queue);
+    const revision=++queue.revision;
     set((state) => ({
       sessions: state.sessions.map((session) =>
         session.id === sessionId
@@ -656,14 +698,28 @@ export const useAppStore = create<AppStore>((set, get) => ({
           : session,
       ),
     }));
-    try {
-      await api.sessionUpdate(sessionId, { reasoningEffort: effort });
-    } catch (error) {
-      get().notify("error", "思考强度保存失败", errorMessage(error));
-    }
+    queue.tail = queue.tail.then(async()=>{
+      try {
+        const saved=await api.sessionUpdate(sessionId,{reasoningEffort:effort});
+        queue.confirmed=saved.reasoningEffort;
+      } catch(error) {
+        if(queue.revision===revision){
+          set(s=>({sessions:s.sessions.map(row=>row.id===sessionId?{...row,reasoningEffort:queue.confirmed}:row)}));
+          get().notify("error","思考强度保存失败",errorMessage(error));
+        }
+      } finally { if(queue.revision===revision)effortWrites.delete(sessionId); }
+    });
+    await queue.tail;
   },
 
-  sendMessage: async ({ text, attachments, mode, providerId, model, reasoningEffort }) => {
+  sendMessage: async ({
+    text,
+    attachments,
+    mode,
+    providerId,
+    model,
+    reasoningEffort,
+  }) => {
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
     if (!get().currentProjectId) {
@@ -678,7 +734,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
     const session = get().sessions.find((item) => item.id === sessionId);
     if (!session) return;
-    if (reasoningEffort && session.reasoningEffort !== reasoningEffort) {
+    if (
+      reasoningEffort &&
+      (session.reasoningEffort ?? "auto") !== reasoningEffort
+    ) {
       void api.sessionUpdate(sessionId, { reasoningEffort });
     }
 
@@ -732,7 +791,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     if (mode === "agent") {
       if (attachments.length > 0) {
-        get().notify("warning", "Agent 模式暂不支持附件，请让 Agent 直接读取项目文件");
+        get().notify(
+          "warning",
+          "Agent 模式暂不支持附件，请让 Agent 直接读取项目文件",
+        );
         return;
       }
       try {
@@ -864,11 +926,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (get().queueProcessing) return;
     const sessionId = get().currentSessionId;
     if (!sessionId || sessionIsBusy(get(), sessionId)) return;
-    const next = get().queuedMessages.find((item) => item.sessionId === sessionId);
+    const next = get().queuedMessages.find(
+      (item) => item.sessionId === sessionId,
+    );
     if (!next) return;
     set((state) => ({
       queueProcessing: true,
-      queuedMessages: state.queuedMessages.filter((item) => item.id !== next.id),
+      queuedMessages: state.queuedMessages.filter(
+        (item) => item.id !== next.id,
+      ),
     }));
     try {
       await get().sendMessage({
@@ -897,11 +963,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
       get().notify("warning", "没有可重试的用户消息");
       return;
     }
-    const providerId =
-      session.providerId || settings.routing.chat.providerId || providers.find((p) => p.category === "chat" && p.enabled && !p.isTemplate)?.id;
-    const provider = providers.find((item) => item.id === providerId);
-    const model = session.model || settings.routing.chat.model || provider?.defaultChatModel || "";
-    if (!providerId || !provider || !model) {
+    const available = providers.filter(
+      (p) => p.category === "chat" && p.enabled && !p.isTemplate,
+    );
+    const { providerId, model } = composerRoute(
+      available,
+      session,
+      settings.routing.chat,
+    );
+    // Retrying is not consent to send past messages to a different provider.
+    if (
+      !providerId ||
+      !model ||
+      (session.providerId && session.providerId !== providerId)
+    ) {
       get().notify("warning", "当前会话没有可用的聊天模型");
       return;
     }
@@ -930,7 +1005,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (get().activeChat?.requestId === requestId) set({ activeChat: null });
       try {
         const next = await api.messageList(currentSessionId);
-        if (get().currentSessionId === currentSessionId) set({ messages: next });
+        if (get().currentSessionId === currentSessionId)
+          set({ messages: next });
       } catch {
         /* ignore */
       }
@@ -966,7 +1042,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       await get().selectSession(task.sessionId);
     }
     set({ activeTaskId: taskId });
-    await Promise.all([get().refreshTaskDetail(taskId), get().refreshChanges()]);
+    await Promise.all([
+      get().refreshTaskDetail(taskId),
+      get().refreshChanges(),
+    ]);
   },
 
   refreshTaskDetail: async (taskId) => {
@@ -1012,14 +1091,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   resolveApproval: async (callId, approved) => {
     try {
-      await api.resolveApproval(callId, approved);
-      set((state) => ({
-        pendingApprovals: state.pendingApprovals.filter(
-          (approval) => approval.callId !== callId,
-        ),
-      }));
+      const accepted=await api.resolveApproval(callId, approved);
+      set((state) => ({pendingApprovals:state.pendingApprovals.filter(a=>a.callId!==callId)}));
+      if(!accepted)get().notify("info","请求已失效");
+      return accepted?"resolved":"expired";
     } catch (error) {
-      get().notify("error", "审批处理失败", errorMessage(error));
+      get().notify("error", "审批处理失败", errorMessage(error));return "error";
     }
   },
 
@@ -1027,13 +1104,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const projectId = get().currentProjectId;
     const taskId = get().activeTaskId;
     try {
-      if (taskId) {
-        set({ changes: await api.changeList({ taskId }) });
-      } else if (projectId) {
-        set({ changes: await api.changeList({ projectId }) });
-      } else {
-        set({ changes: [] });
-      }
+      const changes = taskId ? await api.changeList({ taskId }) :
+        projectId ? await api.changeList({ projectId }) : [];
+      if (projectId === get().currentProjectId && taskId === get().activeTaskId) set({ changes });
     } catch {
       /* ignore */
     }
@@ -1046,8 +1119,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return;
     }
     try {
-      set({ projectGit: await api.gitStatus(projectId) });
+      const projectGit = await api.gitStatus(projectId);
+      if (get().currentProjectId === projectId) set({ projectGit });
     } catch (error) {
+      if (get().currentProjectId !== projectId) return;
       set({
         projectGit: {
           isRepo: false,
@@ -1185,7 +1260,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (get().diff?.changeId === changeId) {
         set((state) => ({
           diff: state.diff
-            ? { ...state.diff, changeStatus: action === "accept" ? "accepted" : "reverted" }
+            ? {
+                ...state.diff,
+                changeStatus: action === "accept" ? "accepted" : "reverted",
+              }
             : null,
         }));
       }
@@ -1194,7 +1272,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
         action === "accept" ? "已接受变更" : "已撤销变更",
       );
     } catch (error) {
-      get().notify("error", action === "accept" ? "接受失败" : "撤销失败", errorMessage(error));
+      get().notify(
+        "error",
+        action === "accept" ? "接受失败" : "撤销失败",
+        errorMessage(error),
+      );
       throw error;
     }
   },
@@ -1210,8 +1292,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
         rows: 28,
       });
       const name =
-        targetShell === "cmd" ? "CMD" : targetShell === "wsl" ? "WSL" : "PowerShell";
-      const count = get().terminals.filter((tab) => tab.shell === targetShell).length + 1;
+        targetShell === "cmd"
+          ? "CMD"
+          : targetShell === "wsl"
+            ? "WSL"
+            : "PowerShell";
+      const count =
+        get().terminals.filter((tab) => tab.shell === targetShell).length + 1;
       const tab: TerminalTab = {
         id,
         title: `${name} ${count}`,
@@ -1242,7 +1329,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         terminals,
         activeTerminalId:
           state.activeTerminalId === terminalId
-            ? terminals[terminals.length - 1]?.id ?? null
+            ? (terminals[terminals.length - 1]?.id ?? null)
             : state.activeTerminalId,
       };
     });
@@ -1292,7 +1379,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         });
       }
       if (event.message && event.sessionId === state.currentSessionId) {
-        set((current) => ({ messages: upsertMessage(current.messages, event.message!) }));
+        set((current) => ({
+          messages: upsertMessage(current.messages, event.message!),
+        }));
       }
       if (
         state.activeChat &&
@@ -1414,9 +1503,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
         void get().refreshGit();
       }, 250);
     } else if (
-      ["TaskCompleted", "TaskFailed", "TaskCancelled", "TaskInterrupted"].includes(
-        event.type,
-      )
+      [
+        "TaskCompleted",
+        "TaskFailed",
+        "TaskCancelled",
+        "TaskInterrupted",
+      ].includes(event.type)
     ) {
       set((state) => ({
         pendingApprovals: state.pendingApprovals.filter(

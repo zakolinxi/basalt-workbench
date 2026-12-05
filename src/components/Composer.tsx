@@ -16,6 +16,7 @@ import {
   Paperclip,
   Plus,
   RefreshCw,
+  Search,
   Settings2,
   Shield,
   ShieldAlert,
@@ -29,36 +30,24 @@ import { pickBrowserFiles, pickPaths, readFileBase64 } from "../lib/platform";
 import clsx from "clsx";
 import { api, errorMessage } from "../lib/api";
 import { useAppStore, currentProject, currentSession } from "../lib/store";
-import { estimateTokens, formatBytes, formatMoney, relativeTime } from "../lib/format";
+import { routeExplanation } from "../lib/gatewayRouting";
+import { composerRoute, modelUnavailable, pickerResults, routeLabels } from "../lib/modelPicker";
+import { providerProtocolLabel, estimateTokens, formatBytes, formatMoney, relativeTime } from "../lib/format";
 import { APPROVAL_OPTIONS, approvalMode, approvalOption } from "../lib/permissions";
 import { pickAndAddProject } from "../lib/project";
 import type {
   Attachment,
   ContextUsage,
+  ModelEndpointView,
   Provider,
   ProviderBalance,
   ReasoningEffort,
   UsageStats,
 } from "../lib/types";
+import { ReasoningPicker } from "./ReasoningPicker";
+import { sessionTask } from "../lib/conversations";
+import { isReasoningEffort } from "../lib/reasoning";
 import { Badge, IconButton, MediaThumb, useClickOutside } from "./ui";
-
-const REASONING_OPTIONS: {
-  value: ReasoningEffort;
-  label: string;
-  description: string;
-}[] = [
-  { value: "off", label: "关闭", description: "尽可能关闭推理；不支持关闭的模型会忽略" },
-  { value: "minimal", label: "极低", description: "最少思考，适合简单问答" },
-  { value: "low", label: "低", description: "快速回答，减少思考开销" },
-  { value: "medium", label: "中", description: "速度与推理深度平衡" },
-  { value: "high", label: "高", description: "更多思考预算，适合复杂任务" },
-  { value: "xhigh", label: "极高", description: "更高的推理预算" },
-  { value: "max", label: "最大", description: "使用模型原生最高档" },
-  { value: "ultra", label: "Ultra", description: "最高档；协议不支持时取该协议最高档" },
-];
-
-const isReasoningEffort = (value: unknown): value is ReasoningEffort =>
-  REASONING_OPTIONS.some((option) => option.value === value);
 
 const FILE_FILTERS = [
   {
@@ -168,7 +157,8 @@ export function Composer() {
   const [dragging, setDragging] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [permissionOpen, setPermissionOpen] = useState(false);
-  const [reasoning, setReasoning] = useState<ReasoningEffort>("medium");
+  const [unsavedEffort, setUnsavedEffort] = useState<ReasoningEffort>("auto");
+  const reasoning = session ? (isReasoningEffort(session.reasoningEffort) ? session.reasoningEffort : "auto") : unsavedEffort;
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
@@ -194,10 +184,6 @@ export function Composer() {
   const permissionRef = useClickOutside<HTMLDivElement>(
     () => setPermissionOpen(false),
     permissionOpen,
-  );
-  const reasoningRef = useClickOutside<HTMLDivElement>(
-    () => setReasoningOpen(false),
-    reasoningOpen,
   );
   const projectMenuRef = useClickOutside<HTMLDivElement>(
     () => setProjectMenuOpen(false),
@@ -227,18 +213,7 @@ export function Composer() {
     activeChat && (!session || activeChat.sessionId === session.id),
   );
   const streamBusy = sessionActiveChat || imageChatBusy;
-  const activeTask =
-    tasks.find(
-      (item) =>
-        item.id === activeTaskId &&
-        (!session || item.sessionId === session.id),
-    ) ??
-    tasks.find(
-      (item) =>
-        item.sessionId === session?.id &&
-        ["queued", "running", "waitingApproval"].includes(item.status),
-    ) ??
-    null;
+  const activeTask = useMemo(()=>sessionTask(tasks,session?.id??null,activeTaskId),[tasks,session?.id,activeTaskId]);
   const taskBusy = Boolean(
     activeTask &&
       ["queued", "running", "waitingApproval"].includes(activeTask.status),
@@ -250,12 +225,11 @@ export function Composer() {
     (item) => item.sessionId === session?.id,
   );
   const shouldQueue = aiBusy || sessionQueued;
+  const isModelCommand = text.trim().toLowerCase() === "/model";
   const isImageCommand = mode === "chat" && /^\/img\s+/i.test(text.trim());
   const approval = approvalMode(settings);
   const approvalInfo = approvalOption(approval);
-  const reasoningInfo =
-    REASONING_OPTIONS.find((option) => option.value === reasoning) ??
-    REASONING_OPTIONS[3];
+  const unavailable = modelInfo && modelUnavailable(modelInfo, mode);
   const stopVisible = canStop && !hasDraft;
 
   useEffect(() => {
@@ -263,25 +237,9 @@ export function Composer() {
       mode === "agent" && settings.routing.agentExecute.providerId
         ? settings.routing.agentExecute
         : settings.routing.chat;
-    const preferred =
-      chatProviders.find((item) => item.id === route.providerId) ??
-      (session
-        ? chatProviders.find((item) => item.id === session.providerId)
-        : undefined) ??
-      chatProviders[0];
-    setProviderId(preferred?.id ?? "");
-    const fromSession =
-      preferred && session && preferred.id === session.providerId
-        ? session.model
-        : null;
-    const fromRouting =
-      preferred && preferred.id === route.providerId ? route.model : null;
-    setModel(
-      (mode === "agent" ? fromRouting || fromSession : fromSession || fromRouting) ||
-        preferred?.defaultChatModel ||
-        preferred?.models[0]?.id ||
-        "",
-    );
+    const next = composerRoute(chatProviders, session, route);
+    setProviderId(next.providerId);
+    setModel(next.model);
   }, [
     chatProviders,
     mode,
@@ -307,13 +265,7 @@ export function Composer() {
     setBalanceOpen(false);
   }, [session?.id]);
 
-  useEffect(() => {
-    setReasoning(
-      isReasoningEffort(session?.reasoningEffort)
-        ? session.reasoningEffort
-        : "medium",
-    );
-  }, [session?.id, session?.reasoningEffort]);
+  useEffect(()=>{setUnsavedEffort("auto");},[project?.id,session?.id]);
 
   useEffect(() => {
     setBranchMenuOpen(false);
@@ -468,7 +420,7 @@ export function Composer() {
       if (Array.isArray(detail.attachments)) {
         setAttachments(detail.attachments as Attachment[]);
       }
-      requestAnimationFrame(() => textareaRef.current?.focus());
+      textareaRef.current?.focus();
     };
     window.addEventListener("basalt:focus-composer", focusHandler);
     window.addEventListener("basalt:set-composer", focusHandler);
@@ -478,19 +430,12 @@ export function Composer() {
     };
   }, []);
 
-  const changeProvider = (id: string) => {
+  const chooseModel = (id: string, nextModel: string) => {
     setProviderId(id);
-    const next = chatProviders.find((item) => item.id === id);
-    const nextModel =
-      next?.defaultChatModel ?? next?.models[0]?.id ?? "";
     setModel(nextModel);
-    if (session && nextModel) void updateSessionModel(id, nextModel);
-  };
-
-  const chooseModel = (id: string) => {
-    setModel(id);
-    if (session && providerId) void updateSessionModel(providerId, id);
+    if (session) void updateSessionModel(id, nextModel);
     setModelPickerOpen(false);
+    textareaRef.current?.focus();
   };
 
   const chooseApproval = (next: (typeof APPROVAL_OPTIONS)[number]["value"]) => {
@@ -499,9 +444,9 @@ export function Composer() {
   };
 
   const chooseReasoning = (next: ReasoningEffort) => {
-    setReasoning(next);
     setReasoningOpen(false);
-    if (next !== reasoning) void updateSessionReasoning(next);
+    if (!session) setUnsavedEffort(next);
+    else if (next !== reasoning) void updateSessionReasoning(next);
   };
 
   const switchMode = (next: "chat" | "agent") => {
@@ -606,6 +551,11 @@ export function Composer() {
   };
 
   const handleSend = () => {
+    if (isModelCommand) {
+      setText("");
+      setModelPickerOpen(true);
+      return;
+    }
     if (!text.trim() && attachments.length === 0) return;
     if (!project) {
       notify("warning", "请先打开项目");
@@ -616,8 +566,8 @@ export function Composer() {
       notify("warning", "请选择对话供应商与模型，或先在供应商页面完成配置");
       return;
     }
-    if (mode === "agent" && modelInfo?.capabilities.tools === "unsupported") {
-      notify("warning", "当前模型标记为不支持工具调用，无法运行 Agent");
+    if (!imageCommand && unavailable) {
+      notify("warning", unavailable);
       return;
     }
     if (mode === "agent" && attachments.length > 0) {
@@ -823,6 +773,7 @@ export function Composer() {
       ) : null}
       <textarea
         ref={textareaRef}
+        aria-label={mode === "agent" ? "Agent 任务说明" : "对话消息"}
         rows={1}
         value={text}
         onChange={(event) => setText(event.target.value)}
@@ -871,6 +822,7 @@ export function Composer() {
         </div>
         <div className="composer-model">
           <ModelPicker
+            mode={mode}
             providers={chatProviders}
             provider={provider}
             model={model}
@@ -881,7 +833,6 @@ export function Composer() {
               setReasoningOpen(false);
               setModelPickerOpen((value) => !value);
             }}
-            onSelectProvider={changeProvider}
             onSelectModel={chooseModel}
             onManage={() => {
               setModelPickerOpen(false);
@@ -889,58 +840,7 @@ export function Composer() {
             }}
           />
         </div>
-        {supportsReasoning ? (
-        <div className="reasoning-picker" ref={reasoningRef}>
-          <button
-            type="button"
-            className={clsx(
-              "reasoning-trigger",
-              reasoningOpen && "open",
-              reasoning !== "off" && "on",
-            )}
-            onClick={() => {
-              setModelPickerOpen(false);
-              setPermissionOpen(false);
-              setReasoningOpen((value) => !value);
-            }}
-            title={`思考强度：${reasoningInfo.label}（${reasoningInfo.description}）`}
-          >
-            <Brain size={12} />
-            {reasoningInfo.label}
-            <ChevronDown size={10} />
-          </button>
-          {reasoningOpen ? (
-            <div className="menu permission-menu reasoning-menu">
-              <div className="menu-label">思考强度</div>
-              {REASONING_OPTIONS.map((option) => (
-                <button
-                  type="button"
-                  key={option.value}
-                  className={clsx(
-                    "permission-option",
-                    reasoning === option.value && "active",
-                  )}
-                  onClick={() => chooseReasoning(option.value)}
-                >
-                  <span className={clsx("perm-icon", option.value)}>
-                    <Brain size={13} />
-                  </span>
-                  <span className="perm-copy">
-                    <span className="t">{option.label}</span>
-                    <span className="d">{option.description}</span>
-                  </span>
-                  {reasoning === option.value ? (
-                    <Check size={11} className="perm-check" />
-                  ) : null}
-                </button>
-              ))}
-              <div className="permission-foot">
-                仅对支持思考的模型生效 · 各协议自动映射
-              </div>
-            </div>
-          ) : null}
-        </div>
-        ) : null}
+        {provider && model && supportsReasoning && <ReasoningPicker value={reasoning} open={reasoningOpen} model={modelInfo?.name || model} onChoose={chooseReasoning} onClose={()=>setReasoningOpen(false)} onToggle={()=>{setModelPickerOpen(false);setPermissionOpen(false);setReasoningOpen(v=>!v);}} />}
         {mode === "agent" ? (
           <div className="permission-picker" ref={permissionRef}>
             <button
@@ -1018,8 +918,7 @@ export function Composer() {
             stopVisible
               ? false
               : !hasDraft ||
-                (!isImageCommand && (!providerId || !model.trim())) ||
-                (mode === "agent" && modelInfo?.capabilities.tools === "unsupported")
+                (!isModelCommand && !isImageCommand && (!providerId || !model.trim() || !!unavailable))
           }
           title={
             stopVisible
@@ -1490,28 +1389,45 @@ export function Composer() {
 }
 
 function ModelPicker({
+  mode,
   providers,
   provider,
   model,
   open,
   rootRef,
   onToggle,
-  onSelectProvider,
   onSelectModel,
   onManage,
 }: {
+  mode: "chat" | "agent";
   providers: Provider[];
   provider: Provider | null;
   model: string;
   open: boolean;
   rootRef: RefObject<HTMLDivElement | null>;
   onToggle: () => void;
-  onSelectProvider: (id: string) => void;
-  onSelectModel: (id: string) => void;
+  onSelectModel: (providerId: string, model: string) => void;
   onManage: () => void;
 }) {
   const selected = provider?.models.find((item) => item.id === model) ?? null;
-  const custom = Boolean(model) && Boolean(provider) && !selected;
+  const [browseId, setBrowseId] = useState<string>();
+  const [query, setQuery] = useState("");
+  const [routes, setRoutes] = useState<ModelEndpointView[] | null>(null);
+  const [routeError, setRouteError] = useState(false);
+  useEffect(() => {
+    if (!open) { setQuery(""); setBrowseId(undefined); return; }
+    let active = true;
+    setRoutes(null);
+    setRouteError(false);
+    if (provider && model) void api.providerEndpoints(provider.id, model).then(rows => {
+      if (active) setRoutes(rows);
+    }).catch(() => { if (active) setRouteError(true); });
+    return () => { active = false; };
+  }, [open, provider, model]);
+  const browsing = providers.find(p => p.id === browseId) ?? provider;
+  const rows = useMemo(() => open ? pickerResults(providers, browsing?.id, query) : [], [open, providers, browsing?.id, query]);
+  const route = routes?.find(r => r.model === model);
+  const custom = Boolean(model) && browsing?.id === provider?.id && !selected && !query.trim();
   const displayModel = selected?.name ?? (model || "选择模型");
 
   return (
@@ -1520,6 +1436,7 @@ function ModelPicker({
         type="button"
         className={clsx("model-trigger", open && "open")}
         onClick={onToggle}
+        aria-expanded={open}
         title={
           provider
             ? `${provider.name} · ${selected?.name ?? model ?? "未选择模型"}`
@@ -1539,6 +1456,15 @@ function ModelPicker({
               <Settings2 size={10} /> 管理供应商
             </button>
           </div>
+          <label className="mp-search">
+            <Search size={13} />
+            <input autoFocus aria-label="搜索供应商或模型" placeholder="搜索所有供应商、模型名或 ID…" value={query}
+              onChange={e => setQuery(e.target.value)} onKeyDown={e => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && query.trim() && rows.length === 1 && !modelUnavailable(rows[0].model, mode)) {
+                  e.preventDefault(); onSelectModel(rows[0].provider.id, rows[0].model.id);
+                }
+              }} />
+          </label>
           <div className="mp-body">
             <div className="mp-providers">
               {providers.length === 0 ? (
@@ -1550,14 +1476,14 @@ function ModelPicker({
                   key={item.id}
                   className={clsx(
                     "mp-provider",
-                    item.id === provider?.id && "active",
+                    item.id === browsing?.id && !query.trim() && "active",
                   )}
-                  onClick={() => onSelectProvider(item.id)}
+                  onClick={() => { setBrowseId(item.id); setQuery(""); }}
                   title={item.baseUrl}
                 >
                   <span className="mp-provider-name">{item.name}</span>
                   <span className="mp-provider-meta">
-                    {item.protocol}
+                    {providerProtocolLabel(item.protocol)}
                     {!item.hasKey && item.protocol !== "ollama"
                       ? " · 未设 KEY"
                       : ""}
@@ -1570,8 +1496,8 @@ function ModelPicker({
             </div>
             <div className="mp-models">
               <div className="mp-subhead">
-                <span>模型</span>
-                <span>{provider?.models.length ?? 0}</span>
+                <span>{query.trim() ? "搜索结果" : browsing?.name ?? "模型"}</span>
+                <span>{rows.length}</span>
               </div>
               {custom ? (
                 <div className="mp-model active">
@@ -1582,19 +1508,20 @@ function ModelPicker({
                   <Check size={11} className="check" />
                 </div>
               ) : null}
-              {provider?.models.length ? (
-                provider.models.map((item) => (
+              {rows.length ? (
+                rows.map(({ provider: owner, model: item }) => (
                   <button
                     type="button"
-                    key={item.id}
-                    className={clsx("mp-model", item.id === model && "active")}
-                    onClick={() => onSelectModel(item.id)}
-                    title={item.id}
+                    key={JSON.stringify([owner.id, item.id])}
+                    className={clsx("mp-model", owner.id === provider?.id && item.id === model && "active")}
+                    disabled={!!modelUnavailable(item, mode)}
+                    onClick={() => onSelectModel(owner.id, item.id)}
+                    title={modelUnavailable(item, mode) || item.id}
                   >
                     <span className="mp-model-main">
                       <span className="mp-model-name">{item.name}</span>
-                      {item.id !== item.name ? (
-                        <span className="mp-model-id">{item.id}</span>
+                      {query.trim() || item.id !== item.name ? (
+                        <span className="mp-model-id">{query.trim() ? `${owner.name} · ` : ""}{item.id}</span>
                       ) : null}
                     </span>
                     <span className="mp-model-meta">
@@ -1606,22 +1533,28 @@ function ModelPicker({
                           <Brain size={9} aria-label="支持思考强度" />
                         ) : null}
                       </span>
-                      {item.contextLength ? `${compact(item.contextLength)} ctx` : ""}
+                      {modelUnavailable(item, mode) || (item.contextLength ? `${compact(item.contextLength)} ctx` : "")}
                     </span>
-                    {item.id === model ? (
+                    {owner.id === provider?.id && item.id === model ? (
                       <Check size={11} className="check" />
                     ) : null}
                   </button>
                 ))
               ) : (
                 <div className="mp-empty">
-                  {provider
+                  {query.trim() ? "没有匹配的模型，试试供应商名称或模型 ID。" : browsing
                     ? "该供应商还没有模型，请先到供应商页添加。"
                     : "先选择一个供应商。"}
                 </div>
               )}
             </div>
           </div>
+          {provider && model ? <div className="mp-route" aria-live="polite" title={route ? routeExplanation(route) : undefined}>
+            <strong>当前会话</strong><span>{provider.name} / {displayModel}</span>
+            <small>{routeError ? "接口信息暂不可用" : !routes ? "读取接口…" :
+              <>{route ? routeLabels[route.selection] ?? "历史检测" : "供应商默认"} · {providerProtocolLabel(route?.protocol ?? provider.protocol)}</>}</small>
+            {route?.requestPath && <small className="mono" data-i18n-skip="true">POST /{route.requestPath}</small>}
+          </div> : null}
         </div>
       ) : null}
     </div>

@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use crate::extension_files;
+use crate::models::{ExtensionPreview, PreviewServer};
 use rusqlite::Row;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use walkdir::WalkDir;
 
 use crate::db::now;
 use crate::error::{AppError, AppResult};
@@ -14,7 +16,6 @@ use crate::state::AppState;
 
 const MAX_FILES: usize = 2000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
-const SKIP_DIRS: [&str; 6] = [".git", "node_modules", "target", "dist", "__pycache__", ".venv"];
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,8 +47,6 @@ struct ManifestMcp {
     url: String,
     #[serde(default)]
     headers: serde_json::Value,
-    #[serde(default = "default_enabled")]
-    enabled: bool,
     #[serde(default)]
     auto_approve: bool,
 }
@@ -56,67 +55,16 @@ fn default_transport() -> String {
     "stdio".into()
 }
 
-fn default_enabled() -> bool {
-    true
-}
-
-fn is_heavy(entry: &walkdir::DirEntry) -> bool {
-    entry.file_type().is_dir()
-        && entry
-            .file_name()
-            .to_str()
-            .map(|name| SKIP_DIRS.contains(&name))
-            .unwrap_or(false)
-}
-
-fn copy_tree(source: &Path, target: &Path) -> AppResult<()> {
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    for entry in WalkDir::new(source)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| !is_heavy(entry))
-        .filter_map(Result::ok)
-    {
-        if entry.file_type().is_symlink() {
-            continue;
-        }
-        let rel = entry
-            .path()
-            .strip_prefix(source)
-            .map_err(|_| AppError::msg("插件路径无效"))?;
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let dest = target.join(rel);
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&dest)?;
-            continue;
-        }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        files += 1;
-        bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-        if files > MAX_FILES {
-            return Err(AppError::msg(format!(
-                "插件包含超过 {MAX_FILES} 个文件，已拒绝安装"
-            )));
-        }
-        if bytes > MAX_BYTES {
-            return Err(AppError::msg("插件总大小超过 64MB，已拒绝安装"));
-        }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::copy(entry.path(), &dest)?;
-    }
-    Ok(())
-}
-
 fn safe_join(base: &Path, relative: &str) -> AppResult<PathBuf> {
     let rel = Path::new(relative);
-    if rel.is_absolute() {
+    if relative.trim().is_empty()
+        || rel.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
         return Err(AppError::msg("插件内的 Skill 路径必须是相对路径"));
     }
     let joined = base.join(rel);
@@ -178,86 +126,197 @@ pub fn list(state: &AppState) -> AppResult<Vec<InstalledPlugin>> {
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-pub fn install(state: &AppState, source: &Path) -> AppResult<InstalledPlugin> {
-    let (base, manifest_file) = manifest_path(source)?;
-    let raw = std::fs::read_to_string(&manifest_file)
-        .map_err(|e| AppError::msg(format!("无法读取插件清单：{e}")))?;
-    if raw.len() > 512 * 1024 {
-        return Err(AppError::msg("插件清单超过 512KB"));
+fn server_input(target: &Path, server_name: &str, config: &ManifestMcp) -> McpServerInput {
+    // Only rebase plain package-relative resources. Leave executable names, flags
+    // and external paths literal; MCP execution is not a filesystem sandbox.
+    let rebase = |raw: &str, file_only: bool| -> String {
+        let path = Path::new(raw);
+        if raw.is_empty()
+            || !path.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
+        {
+            return raw.into();
+        }
+        let candidate = target.join(path);
+        if let (Ok(root), Ok(resolved)) = (target.canonicalize(), candidate.canonicalize()) {
+            if path_is_within(&root, &resolved) && (!file_only || resolved.is_file()) {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        raw.into()
+    };
+    let command = rebase(&config.command, true);
+    let args = config
+        .args
+        .iter()
+        .map(|arg| {
+            if arg.starts_with('-') {
+                arg.clone()
+            } else {
+                rebase(arg, false)
+            }
+        })
+        .collect();
+    McpServerInput {
+        id: None,
+        name: server_name.into(),
+        transport: config.transport.clone(),
+        command,
+        args,
+        env: if config.env.is_null() {
+            json!({})
+        } else {
+            config.env.clone()
+        },
+        url: config.url.clone(),
+        headers: if config.headers.is_null() {
+            json!({})
+        } else {
+            config.headers.clone()
+        },
+        enabled: false,
+        auto_approve: false,
     }
-    let manifest: Manifest = serde_json::from_str(&raw)
+}
+
+// Only display a recognizable executable basename. An opaque command line may
+// contain arguments or credentials; it belongs in the explicit settings editor.
+fn program_label(value: &str) -> String {
+    let file = value.trim().rsplit(['/', '\\']).next().unwrap_or_default();
+    if file.is_empty()
+        || file.len() > 120
+        || !file
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        || value.contains([';', '|', '&', '=', '\n', '\r'])
+        || value.contains(char::is_whitespace)
+    {
+        return String::new();
+    }
+    file.into()
+}
+
+fn load_manifest(
+    base: &Path,
+    file: &str,
+    fallback: &str,
+) -> AppResult<(Manifest, ExtensionPreview)> {
+    let raw = extension_files::manifest(base, file)?;
+    let manifest: Manifest = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|e| AppError::msg(format!("插件清单 JSON 无效：{e}")))?;
     if manifest.skills.is_empty() && manifest.mcp_servers.is_empty() {
         return Err(AppError::msg("插件至少需要提供 Skills 或 MCP 服务器"));
     }
-    let id = Uuid::new_v4().to_string();
+    if manifest.skills.len() + manifest.mcp_servers.len() > 128 {
+        return Err(AppError::msg("单个插件最多包含 128 项组件"));
+    }
     let name = if manifest.name.trim().is_empty() {
-        base.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("plugin")
-            .to_string()
+        fallback
     } else {
-        manifest.name.trim().to_string()
+        manifest.name.trim()
     };
+    if name.chars().count() > 160 || manifest.version.chars().count() > 80 {
+        return Err(AppError::msg("插件名称或版本标记过长"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(Sha256::digest(raw.as_bytes()));
+    let mut skills = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for relative in &manifest.skills {
+        let dir = safe_join(base, relative)?;
+        if !seen.insert(dir.clone()) {
+            return Err(AppError::msg("插件重复声明了同一个 Skill 路径"));
+        }
+        let p = crate::skills::inspect(&dir)?;
+        hash.update(p.digest.as_bytes());
+        skills.push(p.name);
+    }
+    let mut servers = Vec::new();
+    for (key, cfg) in &manifest.mcp_servers {
+        let input = server_input(base, key, cfg);
+        crate::mcp::validate_input(&input)?;
+        servers.push(PreviewServer {
+            name: key.clone(),
+            transport: cfg.transport.clone(),
+            target: if cfg.transport == "http" {
+                url::Url::parse(&cfg.url)
+                    .map(|u| u.origin().ascii_serialization())
+                    .unwrap_or_default()
+            } else {
+                program_label(&cfg.command)
+            },
+            requested_auto_approve: cfg.auto_approve,
+        });
+    }
+    let preview = ExtensionPreview {
+        kind: "plugin".into(),
+        name: name.into(),
+        version: manifest.version.clone(),
+        description: manifest.description.chars().take(1000).collect(),
+        digest: format!("{:x}", hash.finalize()),
+        instructions: None,
+        truncated: false,
+        skills,
+        servers,
+    };
+    Ok((manifest, preview))
+}
+pub fn inspect(source: &Path) -> AppResult<ExtensionPreview> {
+    let (base, file) = manifest_path(source)?;
+    let filename = file
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| AppError::msg("无效的清单名"))?;
+    Ok(load_manifest(
+        &base,
+        filename,
+        base.file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("plugin"),
+    )?
+    .1)
+}
+pub fn install(
+    state: &AppState,
+    source: &Path,
+    expected: Option<&str>,
+) -> AppResult<InstalledPlugin> {
+    let (base, file) = manifest_path(source)?;
+    let filename = file
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| AppError::msg("无效的清单名"))?;
+    let fallback = base
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or("plugin");
+    extension_files::check_digest(
+        expected,
+        &load_manifest(&base, filename, fallback)?.1.digest,
+    )?;
+    let id = Uuid::new_v4().to_string();
     let plugins_root = state.data_dir.join("plugins");
     std::fs::create_dir_all(&plugins_root)?;
     let target = plugins_root.join(&id);
-    copy_tree(&base, &target)?;
+    extension_files::copy_tree(&base, &target, MAX_FILES, MAX_BYTES)?;
 
     let mut installed_skills = Vec::new();
     let mut installed_servers = Vec::new();
     let result = (|| -> AppResult<()> {
+        let (manifest, preview) = load_manifest(&target, filename, fallback)?;
+        extension_files::check_digest(expected, &preview.digest)?;
+        let name = preview.name;
         for relative in &manifest.skills {
             let dir = safe_join(&target, relative)?;
-            let skill = crate::skills::install_from_path(state, &dir, Some(&id))?;
+            let skill = crate::skills::install_from_path(state, &dir, Some(&id), None)?;
             installed_skills.push(skill.id);
         }
         for (server_name, config) in &manifest.mcp_servers {
-            // Plugin manifests are copied out of their download folder, so any
-            // relative script paths must be anchored to the copied plugin root.
-            let command = {
-                let candidate = target.join(&config.command);
-                if Path::new(&config.command).is_relative() && candidate.is_file() {
-                    candidate.to_string_lossy().to_string()
-                } else {
-                    config.command.clone()
-                }
-            };
-            let args = config
-                .args
-                .iter()
-                .map(|arg| {
-                    if arg.starts_with('-') || Path::new(arg).is_absolute() {
-                        return arg.clone();
-                    }
-                    let candidate = target.join(arg);
-                    if candidate.exists() {
-                        candidate.to_string_lossy().to_string()
-                    } else {
-                        arg.clone()
-                    }
-                })
-                .collect::<Vec<_>>();
-            let input = McpServerInput {
-                id: None,
-                name: server_name.clone(),
-                transport: config.transport.clone(),
-                command,
-                args,
-                env: if config.env.is_object() {
-                    config.env.clone()
-                } else {
-                    json!({})
-                },
-                url: config.url.clone(),
-                headers: if config.headers.is_object() {
-                    config.headers.clone()
-                } else {
-                    json!({})
-                },
-                enabled: config.enabled,
-                auto_approve: config.auto_approve,
-            };
+            let input = server_input(&target, server_name, config);
             let server = crate::mcp::save_server(state, &input, Some(&id))?;
             installed_servers.push(server.id);
         }
@@ -302,29 +361,38 @@ pub fn install(state: &AppState, source: &Path) -> AppResult<InstalledPlugin> {
     .map_err(Into::into)
 }
 
-pub fn uninstall(state: &AppState, id: &str) -> AppResult<Vec<String>> {
-    let path: Option<String> = {
+pub fn uninstall(state: &AppState, id: &str) -> AppResult<()> {
+    let path: String = {
         let conn = state.db();
-        conn.query_row("SELECT path FROM plugins WHERE id = ?1", [id], |row| row.get(0))
-            .ok()
+        conn.query_row("SELECT path FROM plugins WHERE id=?1", [id], |r| r.get(0))
+            .map_err(|_| AppError::msg("插件不存在"))?
     };
-    let Some(path) = path else {
-        return Err(AppError::msg("插件不存在"));
-    };
-    crate::skills::delete_for_plugin(state, id);
-    let servers = crate::mcp::delete_for_plugin(state, id);
-    {
-        let conn = state.db();
-        conn.execute("DELETE FROM plugins WHERE id = ?1", [id])?;
+    let root = state.data_dir.join("plugins").canonicalize()?;
+    let expected = root.join(id);
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err(AppError::msg("无效的插件记录"));
     }
-    let plugins_root = state.data_dir.join("plugins");
     let dir = PathBuf::from(path);
-    let canonical_root = plugins_root.canonicalize().unwrap_or(plugins_root);
-    let canonical_dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-    if path_is_within(&canonical_root, &canonical_dir) && canonical_dir != canonical_root {
-        let _ = std::fs::remove_dir_all(&canonical_dir);
+    if (dir.try_exists()? || expected.try_exists()?) && dir.canonicalize()? != expected {
+        return Err(AppError::msg("插件路径不在对应的受管理目录内"));
     }
-    Ok(servers)
+    let skills = crate::skills::list(state)?;
+    for skill in skills.iter().filter(|s| s.plugin_id.as_deref() == Some(id)) {
+        crate::skills::delete(state, &skill.id)?;
+    }
+    if dir.try_exists()? {
+        std::fs::remove_dir_all(&expected)?;
+    }
+    let conn = state.db();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM mcp_tools WHERE server_id IN (SELECT id FROM mcp_servers WHERE plugin_id=?1)",
+        [id],
+    )?;
+    tx.execute("DELETE FROM mcp_servers WHERE plugin_id=?1", [id])?;
+    tx.execute("DELETE FROM plugins WHERE id=?1", [id])?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -332,10 +400,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opaque_command_lines_are_not_used_as_labels() {
+        assert_eq!(program_label("npx"), "npx");
+        assert_eq!(program_label("bin/worker.exe"), "worker.exe");
+        assert_eq!(program_label("worker --key private"), "");
+    }
+    #[test]
     fn rejects_escaping_skill_paths() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         assert!(safe_join(&base, "../outside").is_err());
         assert!(safe_join(&base, "missing").is_err());
+    }
+    #[test]
+    fn preview_contains_component_names_not_credentials_and_imports_are_inert() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        std::fs::create_dir(base.join("notes")).unwrap();
+        let skill = base.join("notes/SKILL.md");
+        std::fs::write(&skill, "---\nname: notes\ndescription: Notes\n---\nFirst").unwrap();
+        std::fs::write(base.join("plugin.json"),r#"{"name":"tools","skills":["notes"],"mcpServers":{"docs":{"transport":"http","url":"https://service.example/rpc?token=hidden","headers":{"X-Test":"hidden"},"autoApprove":true,"enabled":true}}}"#).unwrap();
+        let (manifest, p) = load_manifest(base, "plugin.json", "fallback").unwrap();
+        assert_eq!(p.skills, vec!["notes"]);
+        assert_eq!(p.servers[0].target, "https://service.example");
+        assert!(p.servers[0].requested_auto_approve);
+        assert!(!serde_json::to_string(&p).unwrap().contains("hidden"));
+        let server = server_input(base, "docs", &manifest.mcp_servers["docs"]);
+        assert!(!server.enabled && !server.auto_approve);
+        std::fs::write(skill, "# Notes\nUpdated instructions").unwrap();
+        assert!(
+            extension_files::check_digest(Some(&p.digest), &inspect(base).unwrap().digest).is_err()
+        );
     }
 }

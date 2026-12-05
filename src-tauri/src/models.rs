@@ -15,7 +15,7 @@ pub const TASK_FAILED: &str = "failed";
 pub const TASK_CANCELLED: &str = "cancelled";
 pub const TASK_INTERRUPTED: &str = "interrupted";
 
-pub const THEME_PALETTES: [&str; 5] = ["basalt", "forest", "mint", "honey", "parchment"];
+pub const THEME_PALETTES: [&str; 7] = ["basalt", "forest", "mint", "honey", "parchment", "ocean", "iris"];
 
 pub fn default_palette() -> String {
     "basalt".into()
@@ -77,6 +77,8 @@ impl ModelCapabilities {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_override: Option<String>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -93,6 +95,8 @@ fn default_model_source() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
+    #[serde(default)]
+    pub gateway_protocols: Vec<String>,
     pub id: String,
     pub name: String,
     pub category: String,
@@ -119,6 +123,8 @@ pub struct Provider {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInput {
+    #[serde(default)]
+    pub gateway_protocols: Option<Vec<String>>,
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
@@ -159,6 +165,10 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderTestResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_count: Option<usize>,
     pub ok: bool,
     pub message: String,
     pub latency_ms: u64,
@@ -522,10 +532,14 @@ pub struct ModelEndpoint {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelEndpointView {
+    pub reason: &'static str,
+    pub request_path: Option<String>,
+    pub probe_protocols: Vec<String>,
+    pub selection: &'static str,
     pub model: String,
     pub protocol: String,
     pub latency_ms: Option<u64>,
-    pub checked_at: String,
+    pub checked_at: Option<String>,
     pub recommended_protocol: Option<String>,
     pub cost_tier: Option<String>,
     pub speed: Option<String>,
@@ -816,3 +830,13 @@ mod tests {
         assert_eq!(normalize_reasoning_effort(None), None);
     }
 }
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct ExtensionPreview {
+ pub kind:String,pub name:String,pub version:String,pub description:String,pub digest:String,
+ pub instructions:Option<String>,pub truncated:bool,pub skills:Vec<String>,pub servers:Vec<PreviewServer>,
+}
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct PreviewServer {pub name:String,pub transport:String,pub target:String,pub requested_auto_approve:bool}

@@ -79,7 +79,7 @@ fn string_map(value: &Value) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-fn validate_input(input: &McpServerInput) -> AppResult<()> {
+pub(crate) fn validate_input(input: &McpServerInput) -> AppResult<()> {
     if input.name.trim().is_empty() {
         return Err(AppError::msg("MCP 服务器名称不能为空"));
     }
@@ -190,7 +190,7 @@ pub fn save_server(
             conn.execute(
                 "UPDATE mcp_servers SET name = ?2, transport = ?3, command = ?4, args_json = ?5,
                  env_json = ?6, url = ?7, headers_json = ?8, enabled = ?9, auto_approve = ?10,
-                 status = 'idle', last_error = NULL, updated_at = ?11 WHERE id = ?1",
+                 status = 'idle', last_error = NULL, last_refreshed_at = NULL, updated_at = ?11 WHERE id = ?1",
                 params![
                     id,
                     input.name.trim(),
@@ -253,25 +253,6 @@ pub fn delete_server(state: &AppState, id: &str) -> AppResult<()> {
         return Err(AppError::msg("MCP 服务器不存在"));
     }
     Ok(())
-}
-
-pub fn delete_for_plugin(state: &AppState, plugin_id: &str) -> Vec<String> {
-    let ids: Vec<String> = {
-        let conn = state.db();
-        let mut stmt = conn
-            .prepare("SELECT id FROM mcp_servers WHERE plugin_id = ?1")
-            .ok();
-        let Some(stmt) = stmt.as_mut() else {
-            return Vec::new();
-        };
-        stmt.query_map([plugin_id], |row| row.get(0))
-            .map(|rows| rows.filter_map(Result::ok).collect())
-            .unwrap_or_default()
-    };
-    for id in &ids {
-        let _ = delete_server(state, id);
-    }
-    ids
 }
 
 pub fn row_to_tool(row: &Row<'_>, server_name: &str) -> rusqlite::Result<McpTool> {
@@ -384,24 +365,12 @@ pub fn tool_schemas(state: &AppState) -> Vec<ToolSchema> {
         .collect()
 }
 
-pub fn tool_infos(state: &AppState) -> Vec<ToolInfo> {
-    all_tools(state)
-        .into_iter()
-        .map(|tool| {
-            let server = list_servers(state)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|server| server.id == tool.server_id);
-            ToolInfo {
-                name: tool.name,
-                description: tool.description,
-                source: "mcp".into(),
-                server: Some(tool.server_name),
-                readonly: tool.readonly,
-                requires_approval: server.map(|server| !server.auto_approve).unwrap_or(true),
-            }
-        })
-        .collect()
+pub fn tool_infos(state:&AppState)->AppResult<Vec<ToolInfo>> {registry_rows(&state.db())}
+fn registry_rows(conn:&rusqlite::Connection)->AppResult<Vec<ToolInfo>> {
+ // One snapshot; don't load each server's env/header secrets for each individual tool.
+ let mut stmt=conn.prepare("SELECT t.server_id,t.name,t.description,s.name,t.readonly,s.auto_approve FROM mcp_tools t JOIN mcp_servers s ON s.id=t.server_id WHERE s.enabled=1 ORDER BY s.name,s.id,t.name")?;
+ let rows=stmt.query_map([],|r|Ok(ToolInfo{name:tool_full_name(&r.get::<_,String>(0)?,&r.get::<_,String>(1)?),description:r.get(2)?,source:"mcp".into(),server:Some(r.get(3)?),readonly:r.get::<_,bool>(4)?,requires_approval:!r.get::<_,bool>(5)?}))?;
+ Ok(rows.collect::<Result<Vec<_>,_>>()?)
 }
 
 pub fn decision(state: &AppState, full_name: &str) -> PolicyDecision {
@@ -1044,4 +1013,10 @@ mod tests {
         input.url = "ftp://x".into();
         assert!(validate_input(&input).is_err());
     }
+    #[test]fn registry_reads_enabled_servers_and_independent_permissions(){
+        let tmp=tempfile::tempdir().unwrap();let db=crate::db::open_db(tmp.path()).unwrap();
+        for (id,on,auto) in [("server-a",1,0),("server-b",0,1)] {db.execute("INSERT INTO mcp_servers(id,name,transport,enabled,auto_approve,created_at,updated_at) VALUES(?1,?1,'http',?2,?3,'','')",params![id,on,auto]).unwrap();db.execute("INSERT INTO mcp_tools(server_id,name,readonly,refreshed_at) VALUES(?1,'lookup',1,'')",[id]).unwrap();}
+        let rows=registry_rows(&db).unwrap();assert_eq!(rows.len(),1);assert_eq!(rows[0].server.as_deref(),Some("server-a"));assert!(rows[0].readonly&&rows[0].requires_approval);
+    }
+
 }

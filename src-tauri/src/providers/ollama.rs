@@ -104,17 +104,15 @@ impl ChatAdapter for OllamaAdapter {
         let response = ensure_ok(request(client, reqwest::Method::GET, &url, rt).send().await?).await?;
         let value: Value = response.json().await?;
         let mut models = Vec::new();
-        if let Some(items) = value.get("models").and_then(|v| v.as_array()) {
-            for item in items {
-                let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                models.push(DiscoveredModel {
-                    id: name.to_string(),
-                    name: name.to_string(),
-                    context_length: None,
-                });
-            }
+        for item in super::http::catalog_items(&value, "models", false)? {
+            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            models.push(DiscoveredModel {
+                id: name.to_string(),
+                name: name.to_string(),
+                context_length: None,
+            });
         }
         Ok(models)
     }
@@ -127,13 +125,16 @@ impl ChatAdapter for OllamaAdapter {
         emit: &UnboundedSender<ProviderEvent>,
         cancel: &CancellationToken,
     ) -> AppResult<()> {
-        let url = endpoint(rt, "chat")?;
+        let url = rt.chat_endpoint("ollama", &req.model)?;
         let stream = rt.provider.stream;
         let mut body = json!({
             "model": req.model,
             "messages": messages_json(&req.messages),
             "stream": stream
         });
+        if let Some(limit) = req.max_tokens {
+            body["options"] = json!({"num_predict": limit});
+        }
         if !req.tools.is_empty() {
             body["tools"] = tools_json(&req.tools);
         }
@@ -153,9 +154,7 @@ impl ChatAdapter for OllamaAdapter {
 
         if !stream {
             let value: Value = response.json().await?;
-            if let Some(error) = value.get("error") {
-                return Err(AppError::Msg(format!("Ollama 返回错误：{error}")));
-            }
+            super::http::validate_chat_response("ollama", &value)?;
             if let Some(message) = value.get("message") {
                 if let Some(text) = message.get("content").and_then(|v| v.as_str()) {
                     if !text.is_empty() {

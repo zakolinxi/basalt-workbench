@@ -455,11 +455,7 @@ async fn run_task(
             &model,
             &updates,
         );
-        crate::providers::optimize::schedule_model_optimization(
-            state,
-            &rt.provider.id,
-            &model,
-        );
+
 
         let text = round_result.text;
         let assistant_calls = round_result.calls;

@@ -93,8 +93,7 @@ pub fn resolve_approval(
         approvals.remove(&call_id)
     };
     if let Some(sender) = sender {
-        let _ = sender.send(approved);
-        Ok(true)
+        Ok(sender.send(approved).is_ok())
     } else {
         Ok(false)
     }

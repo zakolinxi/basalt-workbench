@@ -3,6 +3,7 @@ pub mod changes;
 pub mod commands;
 pub mod db;
 pub mod error;
+mod extension_files;
 pub mod events;
 pub mod files;
 pub mod git;
@@ -114,6 +115,8 @@ pub fn run() {
             commands::images::chat_image_generate,
             commands::extensions::skill_list,
             commands::extensions::skill_install,
+            commands::extensions::extension_preview,
+            commands::extensions::skill_inspect,
             commands::extensions::skill_set_enabled,
             commands::extensions::skill_delete,
             commands::extensions::mcp_server_list,

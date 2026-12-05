@@ -1,10 +1,40 @@
 use std::path::Path;
 
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{InstalledPlugin, McpServer, McpServerInput, McpTool, Skill, ToolInfo};
 use crate::state::AppState;
+
+// File traversal and hashing should not run on the desktop message loop or an HTTP worker.
+async fn file_work<T: Send + 'static>(
+    task: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|err| AppError::msg(format!("扩展文件操作未完成：{err}")))?
+}
+
+#[tauri::command]
+pub async fn extension_preview(
+    kind: String,
+    path: String,
+) -> AppResult<crate::models::ExtensionPreview> {
+    file_work(move || match kind.as_str() {
+        "skill" => crate::skills::inspect(Path::new(&path)),
+        "plugin" => crate::plugins::inspect(Path::new(&path)),
+        _ => Err(AppError::msg("未知的扩展类型")),
+    })
+    .await
+}
+#[tauri::command]
+pub async fn skill_inspect(
+    state: State<'_, AppState>,
+    skill_id: String,
+) -> AppResult<crate::models::ExtensionPreview> {
+    let app = state.app.clone();
+    file_work(move || crate::skills::inspect_installed(&app.state::<AppState>(), &skill_id)).await
+}
 
 #[tauri::command]
 pub fn skill_list(state: State<'_, AppState>) -> AppResult<Vec<Skill>> {
@@ -12,8 +42,21 @@ pub fn skill_list(state: State<'_, AppState>) -> AppResult<Vec<Skill>> {
 }
 
 #[tauri::command]
-pub fn skill_install(state: State<'_, AppState>, path: String) -> AppResult<Skill> {
-    crate::skills::install_from_path(&state, Path::new(&path), None)
+pub async fn skill_install(
+    state: State<'_, AppState>,
+    path: String,
+    expected_digest: Option<String>,
+) -> AppResult<Skill> {
+    let app = state.app.clone();
+    file_work(move || {
+        crate::skills::install_from_path(
+            &app.state::<AppState>(),
+            Path::new(&path),
+            None,
+            expected_digest.as_deref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -26,8 +69,9 @@ pub fn skill_set_enabled(
 }
 
 #[tauri::command]
-pub fn skill_delete(state: State<'_, AppState>, skill_id: String) -> AppResult<()> {
-    crate::skills::delete(&state, &skill_id)
+pub async fn skill_delete(state: State<'_, AppState>, skill_id: String) -> AppResult<()> {
+    let app = state.app.clone();
+    file_work(move || crate::skills::delete(&app.state::<AppState>(), &skill_id)).await
 }
 
 #[tauri::command]
@@ -46,10 +90,7 @@ pub async fn mcp_server_save(
 }
 
 #[tauri::command]
-pub async fn mcp_server_delete(
-    state: State<'_, AppState>,
-    server_id: String,
-) -> AppResult<()> {
+pub async fn mcp_server_delete(state: State<'_, AppState>, server_id: String) -> AppResult<()> {
     crate::mcp::disconnect(&state, &server_id).await;
     crate::mcp::delete_server(&state, &server_id)
 }
@@ -76,10 +117,7 @@ pub async fn mcp_server_refresh(
 }
 
 #[tauri::command]
-pub fn mcp_tool_list(
-    state: State<'_, AppState>,
-    server_id: String,
-) -> AppResult<Vec<McpTool>> {
+pub fn mcp_tool_list(state: State<'_, AppState>, server_id: String) -> AppResult<Vec<McpTool>> {
     crate::mcp::list_tools(&state, &server_id)
 }
 
@@ -112,7 +150,7 @@ pub async fn mcp_tool_call(
 pub fn tool_registry(state: State<'_, AppState>) -> AppResult<Vec<ToolInfo>> {
     let mut tools = crate::agent::tools::tool_infos();
     tools.extend(crate::skills::tool_infos(&state));
-    tools.extend(crate::mcp::tool_infos(&state));
+    tools.extend(crate::mcp::tool_infos(&state)?);
     Ok(tools)
 }
 
@@ -125,29 +163,29 @@ pub fn plugin_list(state: State<'_, AppState>) -> AppResult<Vec<InstalledPlugin>
 pub async fn plugin_install(
     state: State<'_, AppState>,
     path: String,
+    expected_digest: Option<String>,
 ) -> AppResult<InstalledPlugin> {
-    if !Path::new(&path).exists() {
-        return Err(AppError::msg("插件路径不存在"));
-    }
-    let plugin = crate::plugins::install(&state, Path::new(&path))?;
-    let servers = crate::mcp::list_servers(&state)?
-        .into_iter()
-        .filter(|server| server.plugin_id.as_deref() == Some(plugin.id.as_str()))
-        .collect::<Vec<_>>();
-    for server in servers {
-        let _ = crate::mcp::refresh_tools(&state, &server.id).await;
-    }
-    Ok(plugin)
+    // Register files and disabled components only. Import must never start a plugin process.
+    let app = state.app.clone();
+    file_work(move || {
+        crate::plugins::install(
+            &app.state::<AppState>(),
+            Path::new(&path),
+            expected_digest.as_deref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn plugin_uninstall(
-    state: State<'_, AppState>,
-    plugin_id: String,
-) -> AppResult<()> {
-    let servers = crate::plugins::uninstall(&state, &plugin_id)?;
-    for server_id in servers {
-        crate::mcp::disconnect(&state, &server_id).await;
+pub async fn plugin_uninstall(state: State<'_, AppState>, plugin_id: String) -> AppResult<()> {
+    let servers = crate::mcp::list_servers(&state)?;
+    for server in servers
+        .iter()
+        .filter(|s| s.plugin_id.as_deref() == Some(&plugin_id))
+    {
+        crate::mcp::disconnect(&state, &server.id).await;
     }
-    Ok(())
+    let app = state.app.clone();
+    file_work(move || crate::plugins::uninstall(&app.state::<AppState>(), &plugin_id)).await
 }

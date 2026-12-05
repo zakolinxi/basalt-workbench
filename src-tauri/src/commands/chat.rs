@@ -617,11 +617,7 @@ async fn chat_send_inner(
                 updates.push(("vision", CAP_VERIFIED));
             }
             let _ = mark_capabilities(state, &input.provider_id, &model, &updates);
-            crate::providers::optimize::schedule_model_optimization(
-                state,
-                &input.provider_id,
-                &model,
-            );
+
             Ok(message)
         }
         Err(err) if err.is_cancelled() => {

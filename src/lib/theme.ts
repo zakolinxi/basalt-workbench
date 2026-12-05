@@ -1,14 +1,19 @@
 import type { CornerStyle, ThemeMode, ThemePalette } from "./types";
 
 const CORNER_KEY = "basalt.corner-style.v1";
-const COLOR_TRANSITION_MS = 460;
+const COLOR_TRANSITION_MS = 180;
 
 let transitionTimer: number | null = null;
 
 function beginColorTransition() {
   const root = document.documentElement;
-  root.classList.add("color-transition");
   if (transitionTimer !== null) window.clearTimeout(transitionTimer);
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    root.classList.remove("color-transition");
+    transitionTimer = null;
+    return;
+  }
+  root.classList.add("color-transition");
   transitionTimer = window.setTimeout(() => {
     root.classList.remove("color-transition");
     transitionTimer = null;
@@ -17,7 +22,9 @@ function beginColorTransition() {
 
 export function resolveTheme(mode: ThemeMode): "dark" | "light" {
   if (mode === "system") {
-    return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    return window.matchMedia?.("(prefers-color-scheme: light)").matches
+      ? "light"
+      : "dark";
   }
   return mode;
 }
@@ -28,8 +35,16 @@ export function applyTheme(mode: ThemeMode) {
   if (root.dataset.theme && root.dataset.theme !== resolved) {
     beginColorTransition();
   }
+  try { localStorage.setItem("basalt.theme-mode.v1", mode); } catch { /* optional startup hint */ }
   root.dataset.theme = resolved;
   root.style.colorScheme = resolved;
+  const themeColor = resolved === "light" ? "#faf9f5" : "#111316";
+  document
+    .querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+    ?.setAttribute("content", themeColor);
+  document
+    .querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
+    ?.setAttribute("content", resolved);
 }
 
 export function applyPalette(palette: ThemePalette) {

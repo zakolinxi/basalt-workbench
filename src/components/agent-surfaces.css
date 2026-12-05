@@ -1,0 +1,365 @@
+/* Conversation identity: the same silhouette and semantic colors in every palette. */
+.agent-id {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 85%;
+  color: var(--fg-0);
+}
+.agent-avatar {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--agent-ink, var(--accent));
+  background: var(--agent-tile, var(--accent-soft));
+  border: 1px solid var(--agent-edge, var(--accent-line));
+}
+.agent-id strong {
+  font: 650 14px/1.2 var(--font-display);
+  letter-spacing: -0.02em;
+}
+.agent-id-rule {
+  height: 12px;
+  width: 1px;
+  flex: none;
+  background: var(--line-strong);
+}
+.agent-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 11px/1.4 var(--font-mono);
+  color: var(--fg-2);
+}
+.agent-conversation .msg.assistant .msg-body,
+.agent-conversation .msg.assistant .msg-inline-activity {
+  padding-left: 41px;
+}
+.agent-conversation .msg-head {
+  min-width: 0;
+}
+.agent-conversation .msg-meta {
+  flex: none;
+}
+/* A decision panel is not a toast. Its action row stays in place while the
+ * preview scrolls. Full arguments are always available in a read-only dialog. */
+.agent-conversation .approval-bar.ap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  max-width: 880px;
+  max-height: none;
+  overflow: visible;
+  padding: 0;
+  margin: 0 auto 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--authority-edge);
+  border-radius: var(--radius-md);
+  box-shadow: 0 2px 8px #0001;
+  color: var(--fg-1);
+  min-width: 0;
+}
+.ap-head,
+.ap-operation,
+.ap-actions,
+.ap-buttons,
+.ap-inspect,
+.ap-pages,
+.ap-pages button,
+.ap-buttons button,
+.ap-dialog header,
+.ap-dialog header button,
+.ap-receipt,
+.ap-receipt button {
+  display: flex;
+  align-items: center;
+}
+.ap-head {
+  gap: 8px;
+  min-height: 38px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--authority-edge);
+  background: var(--authority-wash);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+.ap-symbol {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  color: var(--warn);
+  flex: none;
+}
+.ap-head strong {
+  font-size: 13px;
+  color: var(--fg-0);
+  font-weight: 650;
+}
+.ap-inspect {
+  margin-left: auto;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  color: var(--fg-1);
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+}
+.ap-inspect:hover,
+.ap-pages button:hover {
+  background: var(--bg-hover);
+}
+.ap-pages {
+  gap: 1px;
+  color: var(--fg-2);
+  font: 10px var(--font-mono);
+}
+.ap-pages button {
+  justify-content: center;
+  width: 26px;
+  min-height: 28px;
+  border-radius: var(--radius-xs);
+}
+.ap-pages button:disabled {
+  opacity: 0.35;
+}
+.agent-conversation .approval-item.ap-body {
+  display: block;
+  padding: 8px 14px;
+  min-width: 0;
+  overflow: auto;
+  max-height: clamp(62px, 15dvh, 144px);
+  overscroll-behavior: contain;
+}
+.ap-operation {
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.ap-operation svg {
+  color: var(--fg-2);
+  flex: none;
+}
+.ap-operation b {
+  font-size: 12.5px;
+  color: var(--fg-0);
+}
+.ap-operation code {
+  min-width: 0;
+  font: 11.5px var(--font-mono);
+  overflow-wrap: anywhere;
+  color: var(--fg-1);
+}
+.ap-reason {
+  font-size: 11.5px;
+  color: var(--fg-2);
+  margin: 3px 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.ap-preview,
+.ap-dialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 11.5px/1.5 var(--font-mono);
+  color: var(--fg-1);
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  margin: 5px 0 0;
+  padding: 5px 8px;
+  tab-size: 4;
+}
+.ap-preview:empty {
+  display: none;
+}
+.ap-actions {
+  gap: 10px;
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding: 7px 12px;
+}
+.ap-scope {
+  min-width: 0;
+  display: grid;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+.ap-scope small {
+  font-size: 10.5px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ap-buttons {
+  gap: 8px;
+  flex: none;
+}
+.ap-buttons button {
+  min-height: 44px;
+  min-width: 86px;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+}
+.ap-deny {
+  border: 1px solid var(--line-strong);
+  background: var(--bg-1);
+  color: var(--fg-1);
+}
+.ap-allow {
+  background: var(--accent);
+  color: var(--accent-fg);
+  border: 1px solid transparent;
+}
+.ap-deny:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--fg-0);
+}
+.ap-allow:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 2px var(--accent-fg);
+}
+.ap-buttons button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.ap-card button:focus-visible,
+.ap-dialog button:focus-visible,
+.ap-receipt button:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+.ap-error {
+  color: var(--err);
+  font-size: 12px;
+  padding: 0 12px 8px;
+}
+.ap-dialog {
+  width: min(710px, calc(100vw - 24px));
+  max-height: min(78dvh, 680px);
+  padding: 0;
+  background: var(--bg-1);
+  color: var(--fg-1);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-modal);
+}
+.ap-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.ap-dialog::backdrop {
+  background: #0008;
+}
+.ap-dialog header {
+  gap: 8px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--warn);
+}
+.ap-dialog header h2 {
+  font-size: 15px;
+  color: var(--fg-0);
+  margin: 0;
+}
+.ap-dialog header button {
+  width: 44px;
+  height: 44px;
+  justify-content: center;
+  margin-left: auto;
+  color: var(--fg-1);
+}
+.ap-dialog-scroll {
+  overflow: auto;
+  min-height: 0;
+  padding: 14px;
+  overflow-wrap: anywhere;
+}
+.ap-dialog-scroll p {
+  margin: 5px 0;
+  color: var(--fg-2);
+}
+.ap-dialog details {
+  margin-top: 12px;
+}
+.ap-dialog summary {
+  cursor: pointer;
+  color: var(--fg-1);
+}
+.ap-receipt {
+  justify-content: space-between;
+  gap: 8px;
+  max-width: 880px;
+  margin: 0 auto 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+.ap-receipt button {
+  min-height: 44px;
+  gap: 5px;
+  color: var(--accent);
+}
+@media (max-width: 650px) {
+  .agent-conversation .msg.assistant .msg-body,
+  .agent-conversation .msg.assistant .msg-inline-activity {
+    padding-left: 0;
+  }
+  .agent-avatar {
+    height: 30px;
+    width: 30px;
+  }
+  .agent-id {
+    max-width: 79%;
+  }
+  .ap-actions {
+    padding: 7px 9px;
+  }
+  .ap-scope {
+    display: none;
+  }
+  .ap-buttons {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  }
+  .ap-buttons button {
+    min-width: 0;
+  }
+  .ap-head {
+    padding-inline: 8px;
+  }
+  .agent-conversation .approval-item.ap-body {
+    padding: 6px 10px;
+  }
+  .ap-inspect {
+    min-height: 38px;
+  }
+}
+@media (forced-colors: active) {
+  .ap-buttons button,
+  .agent-avatar,
+  .ap-card {
+    border: 1px solid ButtonText;
+  }
+  .ap-allow {
+    background: Highlight;
+    color: HighlightText;
+  }
+  .ap-symbol {
+    color: CanvasText;
+  }
+}
+
+.ap-card { container-type:inline-size;container-name:approval; }
+@container approval (max-width:440px){.ap-actions{padding:7px 9px}.ap-scope{display:none}.ap-buttons{width:100%;display:grid;grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr)}.ap-buttons button{min-width:0;padding-inline:8px}}

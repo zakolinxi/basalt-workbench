@@ -108,9 +108,27 @@ pub async fn call(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, Stri
                 commands::extensions::mcp_tool_call(state, server_id, tool_name, arguments).await,
             )
         }
-        "plugin_install" => {
-            let path: String = p(&args, &["path"])?;
-            wrap(commands::extensions::plugin_install(state, path).await)
+        "extension_preview" => {
+            let kind = p(&args, &["kind"])?;
+            let path = p(&args, &["path"])?;
+            wrap(commands::extensions::extension_preview(kind, path).await)
+        }
+        "skill_inspect" => {
+            let id = p(&args, &["skillId", "skill_id"])?;
+            wrap(commands::extensions::skill_inspect(state, id).await)
+        }
+        "skill_install" | "plugin_install" => {
+            let path = p(&args, &["path"])?;
+            let digest = p(&args, &["expectedDigest", "expected_digest"])?;
+            if cmd == "skill_install" {
+                wrap(commands::extensions::skill_install(state, path, digest).await)
+            } else {
+                wrap(commands::extensions::plugin_install(state, path, digest).await)
+            }
+        }
+        "skill_delete" => {
+            let id = p(&args, &["skillId", "skill_id"])?;
+            wrap(commands::extensions::skill_delete(state, id).await)
         }
         "plugin_uninstall" => {
             let plugin_id: String = p(&args, &["pluginId", "plugin_id"])?;
@@ -185,7 +203,8 @@ fn call_sync(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, String> {
         }
         "provider_model_endpoints" => {
             let provider_id: String = p(&args, &["providerId", "provider_id"])?;
-            wrap(commands::providers::provider_model_endpoints(state, provider_id))
+            let model: Option<String> = p(&args, &["model"])?;
+            wrap(commands::providers::provider_model_endpoints(state, provider_id, model))
         }
         "provider_set_enabled" => {
             let provider_id: String = p(&args, &["providerId", "provider_id"])?;
@@ -450,18 +469,10 @@ fn call_sync(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, String> {
         }
         // ---- extensions -------------------------------------------------
         "skill_list" => wrap(commands::extensions::skill_list(state)),
-        "skill_install" => {
-            let path: String = p(&args, &["path"])?;
-            wrap(commands::extensions::skill_install(state, path))
-        }
         "skill_set_enabled" => {
             let skill_id: String = p(&args, &["skillId", "skill_id"])?;
             let enabled: bool = p(&args, &["enabled"])?;
             wrap(commands::extensions::skill_set_enabled(state, skill_id, enabled))
-        }
-        "skill_delete" => {
-            let skill_id: String = p(&args, &["skillId", "skill_id"])?;
-            wrap(commands::extensions::skill_delete(state, skill_id))
         }
         "mcp_server_list" => wrap(commands::extensions::mcp_server_list(state)),
         "mcp_tool_list" => {

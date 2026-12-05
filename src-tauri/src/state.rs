@@ -47,6 +47,7 @@ impl AppState {
         let conn = db::open_db(&data_dir)?;
         db::mark_interrupted_tasks(&conn)?;
         let http = reqwest::Client::builder()
+            .redirect(crate::providers::http::redirect_policy())
             .user_agent(crate::models::default_user_agent())
             .connect_timeout(Duration::from_secs(20))
             .build()?;

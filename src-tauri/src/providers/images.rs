@@ -239,23 +239,17 @@ impl ImageAdapter for OpenAiImageAdapter {
         let response = ensure_ok(builder.send().await?).await?;
         let value: Value = response.json().await?;
         let mut models = Vec::new();
-        if let Some(items) = value
-            .get("data")
-            .and_then(|v| v.as_array())
-            .or_else(|| value.as_array())
-        {
-            for item in items {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                    models.push(DiscoveredModel {
-                        id: id.to_string(),
-                        name: item
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(id)
-                            .to_string(),
-                        context_length: None,
-                    });
-                }
+        for item in super::http::catalog_items(&value, "data", true)? {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                models.push(DiscoveredModel {
+                    id: id.to_string(),
+                    name: item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id)
+                        .to_string(),
+                    context_length: None,
+                });
             }
         }
         Ok(models)
@@ -412,20 +406,18 @@ impl ImageAdapter for GeminiImageAdapter {
         let response = ensure_ok(builder.send().await?).await?;
         let value: Value = response.json().await?;
         let mut models = Vec::new();
-        if let Some(items) = value.get("models").and_then(|v| v.as_array()) {
-            for item in items {
-                if let Some(full_name) = item.get("name").and_then(|v| v.as_str()) {
-                    let id = model_id(full_name);
-                    models.push(DiscoveredModel {
-                        id: id.clone(),
-                        name: item
-                            .get("displayName")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&id)
-                            .to_string(),
-                        context_length: item.get("inputTokenLimit").and_then(|v| v.as_u64()),
-                    });
-                }
+        for item in super::http::catalog_items(&value, "models", false)? {
+            if let Some(full_name) = item.get("name").and_then(|v| v.as_str()) {
+                let id = model_id(full_name);
+                models.push(DiscoveredModel {
+                    id: id.clone(),
+                    name: item
+                        .get("displayName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&id)
+                        .to_string(),
+                    context_length: item.get("inputTokenLimit").and_then(|v| v.as_u64()),
+                });
             }
         }
         Ok(models)

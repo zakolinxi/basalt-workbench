@@ -27,42 +27,26 @@ function isVersionSegment(segment: string): boolean {
 }
 
 function isLocalHost(host: string): boolean {
-  const value = host.toLowerCase();
-  if (
-    value.startsWith("localhost") ||
-    value.startsWith("127.") ||
-    value.startsWith("0.0.0.0") ||
-    value.startsWith("[::1]") ||
-    value.startsWith("10.") ||
-    value.startsWith("192.168.") ||
-    value.startsWith("host.docker.internal") ||
-    value.endsWith(".local")
-  ) {
-    return true;
-  }
-  if (value.startsWith("172.")) {
-    const second = Number(value.split(".")[1]);
-    return Number.isInteger(second) && second >= 16 && second <= 31;
-  }
-  return false;
+  if (["localhost", "host.docker.internal", "[::1]", "0.0.0.0"].includes(host) || host.endsWith(".local")) return true;
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  const [a, b] = host.split(".").map(Number);
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }
 
 /** Fills in the scheme and API version path so only a host is required. */
 export function normalizeBaseUrl(raw: string, protocol: string): string {
   const value = raw.trim();
   if (!value) return "";
-  let input = value;
-  if (!input.includes("://")) {
-    const local = protocol === "ollama" || isLocalHost(input);
-    input = `${local ? "http" : "https"}://${input}`;
-  }
+  const needsScheme = !value.includes("://");
   let url: URL;
   try {
-    url = new URL(input);
+    url = new URL(needsScheme ? `https://${value}` : value);
   } catch {
     return value;
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return value;
+  // Reparse rather than switching protocol in place (URL strips default ports).
+  if (needsScheme && isLocalHost(url.hostname)) url = new URL(`http://${value}`);
   url.search = "";
   url.hash = "";
 
@@ -101,4 +85,29 @@ export function normalizeBaseUrl(raw: string, protocol: string): string {
   }
   url.pathname = path || "/";
   return url.toString().replace(/\/+$/, "");
+}
+
+/** Local-only hint: an explicit endpoint beats the brand in its hostname. Never infer from a model ID. */
+export function suggestChatProtocol(raw: string, selected: string): string | null {
+  if (!raw.trim()) return null;
+  let url: URL;
+  try { url = new URL(raw.includes("://") ? raw.trim() : `https://${raw.trim()}`); }
+  catch { return null; }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+  const path = url.pathname.replace(/\/+$/, "");
+  const host = url.hostname;
+  let protocol: string | undefined;
+  if (path.endsWith("/chat/completions") || path.endsWith("/v1beta/openai")) protocol = "openai_chat";
+  else if (path.endsWith("/responses")) protocol = "openai_responses";
+  else if (path.endsWith("/messages")) protocol = "anthropic";
+  else if (/\/models\/[^/]+:(streamGenerateContent|generateContent)$/.test(path)) protocol = "gemini";
+  else if (/\/api\/(chat|tags)$/.test(path)) protocol = "ollama";
+  else if (["", "/v1", "/v1beta"].includes(path)) {
+    if (host === "api.anthropic.com") protocol = "anthropic";
+    else if (host === "generativelanguage.googleapis.com") protocol = "gemini";
+    else if (host === "api.openai.com" && !["openai_chat", "openai_responses"].includes(selected)) protocol = "openai_responses";
+    else if (host === "api.deepseek.com") protocol = "openai_chat";
+    else if (!path && ["localhost", "127.0.0.1", "[::1]"].includes(host) && url.port === "11434") protocol = "ollama";
+  }
+  return protocol && protocol !== selected ? protocol : null;
 }

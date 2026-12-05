@@ -8,6 +8,7 @@ import { useAppStore } from "../lib/store";
 import type { Attachment, Message } from "../lib/types";
 import { formatTime } from "../lib/format";
 import { Button, CopyButton, IconButton, MediaThumb } from "./ui";
+import { AgentIdentity } from "./AgentIdentity";
 import { Markdown } from "./Markdown";
 
 function ImageActions({ images }: { images: Attachment[] }) {
@@ -67,15 +68,7 @@ export function MessageItem({
   return (
     <article className={clsx("msg", isUser ? "user" : "assistant")}>
       <header className={clsx("msg-head", isUser && "user-meta")}>
-        {isUser ? null : (
-          <span className="msg-role">
-            <span className="role-mark">B</span>
-            Basalt
-            {message.model ? (
-              <span className="msg-model">{message.model}</span>
-            ) : null}
-          </span>
-        )}
+        {!isUser && <AgentIdentity model={message.model}/>}
         <span className="msg-meta">
           {formatTime(message.createdAt)}
           <CopyButton text={message.content} label="复制" />
@@ -134,11 +127,7 @@ export function StreamingItem({
   return (
     <article className="msg assistant">
       <header className="msg-head">
-        <span className="msg-role">
-          <span className="role-mark">B</span>
-          Basalt
-          {model ? <span className="msg-model">{model}</span> : null}
-        </span>
+        <AgentIdentity model={model}/>
         <span className="msg-meta">
           <span className="streaming-hint">
             <span className="spinner" style={{ width: 9, height: 9 }} />

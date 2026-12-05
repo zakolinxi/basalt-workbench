@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isRemote } from "../lib/bridge";
 import { pickPaths } from "../lib/platform";
 import { requestDirectory } from "../components/DirectoryPicker";
@@ -14,6 +14,9 @@ import {
   Plus,
   Puzzle,
   RefreshCw,
+  BookOpen,
+  Search,
+  X,
   Server,
   ShieldCheck,
   Trash2,
@@ -33,18 +36,25 @@ import type {
 import {
   Badge,
   Button,
-  ConfirmDialog,
   Field,
   IconButton,
   Input,
-  Modal,
-  Select,
   Switch,
   Textarea,
 } from "../components/ui";
 import { TitlebarDrag } from "../components/WindowControls";
 
-type Tab = "skills" | "mcp" | "plugins" | "registry";
+import {
+  extensionLists,
+  serverLocation,
+  serverStatus,
+  tabText,
+  type Tab,
+  type Filter,
+} from "./extensions/catalog";
+import { ExtensionDialog, ConfirmRemoval } from "./extensions/Dialog";
+import { PackageReview, type Review } from "./extensions/PackageReview";
+import "./extensions/hub.css";
 
 /** Native folder dialog on the desktop, desktop-side browser on the phone. */
 async function chooseFolder(title: string): Promise<string | null> {
@@ -53,11 +63,11 @@ async function chooseFolder(title: string): Promise<string | null> {
   return path ?? null;
 }
 
-const TABS: { id: Tab; label: string; icon: typeof Puzzle }[] = [
-  { id: "skills", label: "Skills", icon: Puzzle },
-  { id: "mcp", label: "MCP", icon: Plug },
-  { id: "plugins", label: "插件包", icon: Package },
-  { id: "registry", label: "工具注册表", icon: Wrench },
+const TABS: { id: Tab; icon: typeof Puzzle }[] = [
+  { id: "skills", icon: Puzzle },
+  { id: "mcp", icon: Plug },
+  { id: "plugins", icon: Package },
+  { id: "registry", icon: Wrench },
 ];
 
 const SKILL_SAMPLE = `---
@@ -83,7 +93,7 @@ const PLUGIN_SAMPLE = `{
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-memory"],
       "env": {},
-      "enabled": true,
+      "enabled": false,
       "autoApprove": false
     }
   }
@@ -139,7 +149,9 @@ function parseObject(text: string, label: string): Record<string, string> {
     throw new Error(`${label}必须是 JSON 对象`);
   }
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+  for (const [key, value] of Object.entries(
+    parsed as Record<string, unknown>,
+  )) {
     if (typeof value !== "string") {
       throw new Error(`${label}的值必须全部是字符串`);
     }
@@ -162,9 +174,15 @@ function mcpStatusTone(status: string): "ok" | "warn" | "err" | undefined {
   return undefined;
 }
 
-function schemaSkeleton(schema: Record<string, unknown>): Record<string, unknown> {
+function schemaSkeleton(
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
   const properties = schema?.properties;
-  if (!properties || typeof properties !== "object" || Array.isArray(properties)) {
+  if (
+    !properties ||
+    typeof properties !== "object" ||
+    Array.isArray(properties)
+  ) {
     return {};
   }
   const defaults = (value: unknown): unknown => {
@@ -187,30 +205,34 @@ function schemaSkeleton(schema: Record<string, unknown>): Record<string, unknown
     }
   };
   return Object.fromEntries(
-    Object.entries(properties as Record<string, unknown>).map(([key, value]) => [
-      key,
-      defaults(value),
-    ]),
+    Object.entries(properties as Record<string, unknown>).map(
+      ([key, value]) => [key, defaults(value)],
+    ),
   );
 }
 
 export function ExtensionsView() {
   const notify = useAppStore((state) => state.notify);
   const dataDir = useAppStore((state) => state.dataDir);
-  const setView = useAppStore((state) => state.setView);
+
   const [tab, setTab] = useState<Tab>("skills");
   const [skills, setSkills] = useState<Skill[]>([]);
   const [servers, setServers] = useState<McpServer[]>([]);
   const [plugins, setPlugins] = useState<InstalledPlugin[]>([]);
   const [tools, setTools] = useState<ToolInfo[]>([]);
-  const [toolsByServer, setToolsByServer] = useState<Record<string, McpTool[]>>({});
+  const [toolsByServer, setToolsByServer] = useState<Record<string, McpTool[]>>(
+    {},
+  );
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState<McpDraft | null>(null);
+  const [draftError, setDraftError] = useState<string | null>(null);
   const [deleteSkill, setDeleteSkill] = useState<Skill | null>(null);
   const [deleteServer, setDeleteServer] = useState<McpServer | null>(null);
-  const [deletePlugin, setDeletePlugin] = useState<InstalledPlugin | null>(null);
+  const [deletePlugin, setDeletePlugin] = useState<InstalledPlugin | null>(
+    null,
+  );
   const [toolTest, setToolTest] = useState<{
     server: McpServer;
     tool: McpTool;
@@ -220,71 +242,127 @@ export function ExtensionsView() {
   const [testError, setTestError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
 
+  const [query, setQuery] = useState(""),
+    [filter, setFilter] = useState<Filter>("all"),
+    [owner, setOwner] = useState<string | null>(null);
+  const [failures, setFailures] = useState<Partial<Record<Tab, string>>>({}),
+    [review, setReview] = useState<Review | null>(null),
+    [reviewError, setReviewError] = useState<string | null>(null);
+  const reviewLock = useRef(false),
+    epoch = useRef(0),
+    toolEpoch = useRef(0),
+    testEpoch = useRef(0);
   const loadAll = useCallback(async () => {
+    const ticket = ++epoch.current;
     setLoading(true);
-    try {
-      const [nextSkills, nextServers, nextPlugins, nextTools] = await Promise.all([
-        api.skillList(),
-        api.mcpServerList(),
-        api.pluginList(),
-        api.toolRegistry(),
-      ]);
-      setSkills(nextSkills);
-      setServers(nextServers);
-      setPlugins(nextPlugins);
-      setTools(nextTools);
-    } catch (error) {
-      notify("error", "无法加载扩展", errorMessage(error));
-    } finally {
-      setLoading(false);
-    }
-  }, [notify]);
-
+    const results = await Promise.allSettled([
+      api.skillList(),
+      api.mcpServerList(),
+      api.pluginList(),
+      api.toolRegistry(),
+    ] as const);
+    if (ticket !== epoch.current) return;
+    const [a, b, c, d] = results;
+    if (a.status === "fulfilled") setSkills(a.value);
+    if (b.status === "fulfilled") setServers(b.value);
+    if (c.status === "fulfilled") setPlugins(c.value);
+    if (d.status === "fulfilled") setTools(d.value);
+    const errors: Partial<Record<Tab, string>> = {};
+    const ids: Tab[] = ["skills", "mcp", "plugins", "registry"];
+    results.forEach((r, i) => {
+      if (r.status === "rejected") errors[ids[i]] = errorMessage(r.reason);
+    });
+    setFailures(errors);
+    setLoading(false);
+    toolEpoch.current++;
+    setToolsByServer({});
+    setExpanded({});
+  }, []);
   useEffect(() => {
     void loadAll();
+    return () => {
+      epoch.current++;
+      toolEpoch.current++;
+      testEpoch.current++;
+    };
   }, [loadAll]);
-
-  const counts = useMemo(
-    () => ({
-      skills: skills.filter((skill) => skill.enabled).length,
-      servers: servers.filter((server) => server.enabled).length,
-      tools: tools.length,
-    }),
-    [skills, servers, tools],
+  const switchTab = (next: Tab, pluginId: string | null = null) => {
+    setTab(next);
+    setQuery("");
+    setFilter("all");
+    setOwner(pluginId);
+  };
+  const list = useMemo(
+    () => extensionLists(skills, servers, plugins, tools, query, filter, owner),
+    [skills, servers, plugins, tools, query, filter, owner],
   );
-
-  const installSkill = async () => {
+  const totals = {
+    skills: skills.length,
+    mcp: servers.length,
+    plugins: plugins.length,
+    registry: tools.length,
+  };
+  const clearFilter = () => {
+    setFilter("all");
+    setOwner(null);
+    setQuery("");
+  };
+  const openPath = (path: string) =>
+    void api
+      .openPath(path)
+      .catch((e) => notify("error", "无法打开目录", errorMessage(e)));
+  const prepare = async (kind: "skill" | "plugin", skill?: Skill) => {
+    if (reviewLock.current) return;
+    reviewLock.current = true;
+    setBusy("preview");
+    setReviewError(null);
     try {
-      const selection = await chooseFolder("选择包含 SKILL.md 的文件夹");
-      if (!selection) return;
-      setBusy("install-skill");
-      const skill = await api.skillInstall(selection);
-      notify("success", "Skill 已安装", skill.name);
-      await loadAll();
-      setTab("skills");
-    } catch (error) {
-      notify("error", "安装 Skill 失败", errorMessage(error));
+      if (skill) {
+        setReview({ data: await api.skillInspect(skill.id) });
+        return;
+      }
+      const path = await chooseFolder(
+        kind === "skill"
+          ? "选择包含 SKILL.md 的文件夹"
+          : "选择包含 plugin.json 的插件文件夹",
+      );
+      if (!path) return;
+      setReview({ data: await api.extensionPreview(kind, path), path });
+    } catch (e) {
+      notify("error", "无法预览扩展", errorMessage(e));
     } finally {
+      reviewLock.current = false;
       setBusy(null);
     }
   };
-
-  const installPlugin = async () => {
+  const installReviewed = async () => {
+    if (!review?.path || reviewLock.current) return;
+    reviewLock.current = true;
+    setBusy("install");
+    setReviewError(null);
     try {
-      const selection = await chooseFolder("选择包含 plugin.json 的插件文件夹");
-      if (!selection) return;
-      setBusy("install-plugin");
-      const plugin = await api.pluginInstall(selection);
-      notify("success", "插件已安装", plugin.name);
+      const { data, path } = review;
+      if (data.kind === "skill") await api.skillInstall(path, data.digest);
+      else await api.pluginInstall(path, data.digest);
+      setReview(null);
+      switchTab(data.kind === "skill" ? "skills" : "plugins");
       await loadAll();
-      setTab("plugins");
-    } catch (error) {
-      notify("error", "安装插件失败", errorMessage(error));
+      notify("success", "已安装，组件默认停用", data.name);
+    } catch (e) {
+      setReviewError(errorMessage(e));
     } finally {
+      reviewLock.current = false;
       setBusy(null);
     }
   };
-
+  const reloadRegistry = async () => {
+    try {
+      setTools(await api.toolRegistry());
+      setFailures((f) => ({ ...f, registry: undefined }));
+    } catch (e) {
+      setFailures((f) => ({ ...f, registry: errorMessage(e) }));
+    }
+  };
   const toggleSkill = async (skill: Skill) => {
     setBusy(skill.id);
     try {
@@ -292,7 +370,7 @@ export function ExtensionsView() {
       setSkills((current) =>
         current.map((item) => (item.id === next.id ? next : item)),
       );
-      setTools(await api.toolRegistry());
+      await reloadRegistry();
     } catch (error) {
       notify("error", "更新 Skill 失败", errorMessage(error));
     } finally {
@@ -314,14 +392,19 @@ export function ExtensionsView() {
   };
 
   const refreshServer = async (server: McpServer) => {
+    toolEpoch.current++;
     setBusy(server.id);
     try {
       const list = await api.mcpServerRefresh(server.id);
       setToolsByServer((current) => ({ ...current, [server.id]: list }));
       setExpanded((current) => ({ ...current, [server.id]: true }));
       setServers(await api.mcpServerList());
-      setTools(await api.toolRegistry());
-      notify("success", "MCP 工具已刷新", `${server.name} · ${list.length} 个工具`);
+      await reloadRegistry();
+      notify(
+        "success",
+        "MCP 工具已刷新",
+        `${server.name} · ${list.length} 个工具`,
+      );
     } catch (error) {
       notify("error", "连接 MCP 失败", errorMessage(error));
       setServers(await api.mcpServerList().catch(() => servers));
@@ -337,7 +420,7 @@ export function ExtensionsView() {
       setServers((current) =>
         current.map((item) => (item.id === next.id ? next : item)),
       );
-      setTools(await api.toolRegistry());
+      await reloadRegistry();
     } catch (error) {
       notify("error", "更新 MCP 服务器失败", errorMessage(error));
     } finally {
@@ -372,14 +455,18 @@ export function ExtensionsView() {
   };
 
   const openToolTest = (server: McpServer, tool: McpTool) => {
+    testEpoch.current++;
+    setTesting(false);
     setToolTest({ server, tool });
     setTestArgs(JSON.stringify(schemaSkeleton(tool.inputSchema), null, 2));
     setTestResult(null);
     setTestError(null);
   };
 
+  const callLock = useRef(false);
   const runToolTest = async () => {
-    if (!toolTest || testing) return;
+    if (!toolTest || testing || callLock.current) return;
+    setTestResult(null);
     let args: unknown;
     try {
       args = JSON.parse(testArgs);
@@ -390,19 +477,24 @@ export function ExtensionsView() {
       setTestError(errorMessage(error));
       return;
     }
+    const ticket = ++testEpoch.current;
+    callLock.current = true;
     setTesting(true);
     setTestError(null);
+    setTestResult(null);
     try {
       const result = await api.mcpToolCall(
         toolTest.server.id,
         toolTest.tool.toolName,
         args as Record<string, unknown>,
       );
-      setTestResult(JSON.stringify(result, null, 2));
+      if (ticket === testEpoch.current)
+        setTestResult(JSON.stringify(result, null, 2));
     } catch (error) {
-      setTestError(errorMessage(error));
+      if (ticket === testEpoch.current) setTestError(errorMessage(error));
     } finally {
-      setTesting(false);
+      callLock.current = false;
+      if (ticket === testEpoch.current) setTesting(false);
     }
   };
 
@@ -410,34 +502,62 @@ export function ExtensionsView() {
     const next = !expanded[server.id];
     setExpanded((current) => ({ ...current, [server.id]: next }));
     if (!next || toolsByServer[server.id]) return;
+    const revision = toolEpoch.current;
     try {
       const list = await api.mcpToolList(server.id);
+      if (revision !== toolEpoch.current) return;
       setToolsByServer((current) => ({ ...current, [server.id]: list }));
     } catch (error) {
-      notify("error", "读取 MCP 工具失败", errorMessage(error));
+      if (revision === toolEpoch.current) {
+        setExpanded((c) => ({ ...c, [server.id]: false }));
+        notify("error", "读取 MCP 工具失败", errorMessage(error));
+      }
     }
   };
 
   const saveDraft = async () => {
     if (!draft) return;
+    if (draft.transport === "stdio" && !draft.command.trim()) {
+      setDraftError("stdio 模式需要启动命令");
+      return;
+    }
+    if (draft.transport === "http") {
+      try {
+        const u = new URL(draft.url);
+        if (!["https:", "http:"].includes(u.protocol)) throw Error();
+      } catch {
+        setDraftError("MCP URL 必须使用 http 或 https");
+        return;
+      }
+    }
     if (!draft.name.trim()) {
-      notify("warning", "请填写 MCP 服务器名称");
+      setDraftError("请填写 MCP 服务器名称");
       return;
     }
     setBusy("save-mcp");
+    setDraftError(null);
     try {
       const input: McpServerInput = {
         id: draft.id ?? null,
         name: draft.name.trim(),
         transport: draft.transport,
-        command: draft.command.trim(),
-        args: draft.argsText
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean),
-        env: parseObject(draft.envText, "环境变量"),
-        url: draft.url.trim(),
-        headers: parseObject(draft.headersText, "请求头"),
+        command: draft.transport === "stdio" ? draft.command.trim() : "",
+        args:
+          draft.transport === "stdio"
+            ? draft.argsText
+                .split("\n")
+                .map((line) => line.trim())
+                .filter(Boolean)
+            : [],
+        env:
+          draft.transport === "stdio"
+            ? parseObject(draft.envText, "环境变量")
+            : {},
+        url: draft.transport === "http" ? draft.url.trim() : "",
+        headers:
+          draft.transport === "http"
+            ? parseObject(draft.headersText, "请求头")
+            : {},
         enabled: draft.enabled,
         autoApprove: draft.autoApprove,
       };
@@ -446,459 +566,691 @@ export function ExtensionsView() {
       await loadAll();
       notify("success", "MCP 服务器已保存", "点击“刷新工具”建立连接并加载工具");
     } catch (error) {
-      notify("error", "保存 MCP 服务器失败", errorMessage(error));
+      setDraftError(errorMessage(error));
     } finally {
       setBusy(null);
     }
   };
 
   const groupedTools = useMemo(() => {
-    const groups: Record<string, ToolInfo[]> = { builtin: [], skill: [], mcp: [] };
-    for (const tool of tools) {
+    const groups: Record<string, ToolInfo[]> = {
+      builtin: [],
+      skill: [],
+      mcp: [],
+    };
+    for (const tool of list.registry) {
       (groups[tool.source] ??= []).push(tool);
     }
     return groups;
-  }, [tools]);
+  }, [list.registry]);
 
   return (
-    <div className="view">
+    <div className="view xh-view">
       <div className="page">
-        <header className="page-head">
-          <div>
-            <div className="page-kicker">EXTENSIONS · SKILLS · MCP</div>
-            <h1 className="page-title">扩展</h1>
-            <div className="page-sub">
-              统一工具注册表 · Skill 工作流 · MCP 连接与权限
-            </div>
-          </div>
+        <header className="xh-top">
+          <span className="xh-brand">
+            <Puzzle size={18} />
+            <h1>扩展中心</h1>
+          </span>
           <TitlebarDrag />
-          <div className="page-head-actions">
-            <Button
-              onClick={() =>
-                void api
-                  .openPath(dataDir)
-                  .catch((error) =>
-                    notify("error", "无法打开数据目录", errorMessage(error)),
-                  )
-              }
-            >
-              <FolderOpen size={12} /> 扩展目录
-            </Button>
-            <Button onClick={() => void loadAll()} disabled={loading}>
-              <RefreshCw size={12} className={loading ? "spin" : undefined} /> 刷新
-            </Button>
-            {tab === "skills" ? (
-              <Button
-                variant="primary"
-                onClick={() => void installSkill()}
-                disabled={busy === "install-skill"}
-              >
-                <Plus size={12} /> 安装 Skill
-              </Button>
-            ) : null}
-            {tab === "mcp" ? (
-              <Button variant="primary" onClick={() => setDraft(emptyDraft())}>
-                <Plus size={12} /> 添加服务器
-              </Button>
-            ) : null}
-            {tab === "plugins" ? (
-              <Button
-                variant="primary"
-                onClick={() => void installPlugin()}
-                disabled={busy === "install-plugin"}
-              >
-                <Plus size={12} /> 安装插件
-              </Button>
-            ) : null}
-          </div>
+          <Button
+            size="sm"
+            disabled={loading || !!busy}
+            onClick={() => void loadAll()}
+          >
+            <RefreshCw size={14} className={loading ? "spin" : ""} />
+            刷新
+          </Button>
         </header>
-        <div className="settings-scroll">
-          <div className="settings-inner extensions-inner">
-            <div className="ext-tabs">
-              {TABS.map((item) => {
-                const Icon = item.icon;
-                const count =
-                  item.id === "skills"
-                    ? counts.skills
-                    : item.id === "mcp"
-                      ? counts.servers
-                      : item.id === "plugins"
-                        ? plugins.length
-                        : counts.tools;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={clsx("ext-tab", tab === item.id && "active")}
-                    onClick={() => setTab(item.id)}
+        <div className="xh-shell">
+          <nav className="xh-nav" aria-label="扩展分类">
+            {TABS.map(({ id, icon: Icon }) => (
+              <button
+                type="button"
+                key={id}
+                aria-current={tab === id ? "page" : undefined}
+                onClick={() => switchTab(id)}
+              >
+                <Icon size={16} />
+                <span>{tabText[id].label}</span>
+                <small>{failures[id] ? "—" : totals[id]}</small>
+              </button>
+            ))}
+            <button className="xh-dir" onClick={() => openPath(dataDir)}>
+              <FolderOpen size={15} />
+              数据目录
+            </button>
+          </nav>
+          <main className="xh-main" key={tab}>
+            <div className="xh-document">
+              <div className="xh-heading">
+                <div>
+                  <h2>{tabText[tab].label}</h2>
+                  <p>{tabText[tab].description}</p>
+                </div>
+                {tab !== "registry" && (
+                  <Button
+                    variant="primary"
+                    disabled={!!busy || loading}
+                    onClick={() =>
+                      tab === "mcp"
+                        ? (setDraftError(null), setDraft(emptyDraft()))
+                        : void prepare(tab === "skills" ? "skill" : "plugin")
+                    }
                   >
-                    <Icon size={13} />
-                    {item.label}
-                    <span className="ext-tab-count">{count}</span>
+                    <Plus size={14} />
+                    {tab === "skills"
+                      ? "安装 Skill"
+                      : tab === "mcp"
+                        ? "添加服务器"
+                        : "安装插件"}
+                  </Button>
+                )}
+              </div>
+              <div className="xh-toolbar">
+                <label className="xh-search">
+                  <Search size={14} />
+                  <input
+                    aria-label="搜索当前分类"
+                    placeholder="搜索当前分类"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") setQuery("");
+                    }}
+                  />
+                </label>
+                {tab !== "plugins" && (
+                  <select
+                    className="xh-filter"
+                    aria-label="筛选扩展"
+                    value={filter}
+                    onChange={(e) => setFilter(e.target.value as Filter)}
+                  >
+                    <option value="all">全部</option>
+                    {tab === "registry" ? (
+                      <>
+                        <option value="builtin">内置工具</option>
+                        <option value="skill">Skill</option>
+                        <option value="mcp">MCP</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="enabled">已启用</option>
+                        <option value="disabled">已停用</option>
+                      </>
+                    )}
+                  </select>
+                )}
+                {owner && (
+                  <button
+                    className="xh-owner"
+                    onClick={() => setOwner(null)}
+                    title="清除筛选"
+                  >
+                    {plugins.find((p) => p.id === owner)?.name || owner}
+                    <X size={12} />
                   </button>
-                );
-              })}
-            </div>
-
-            {tab === "skills" ? (
-              <section className="settings-section">
-                <div className="form-section-head">
-                  SKILLS
-                  <span className="right">
-                    <Badge>{counts.skills} ENABLED</Badge>
-                  </span>
+                )}
+              </div>
+              {failures[tab] ? (
+                <div className="xh-empty" role="alert">
+                  <AlertTriangle size={22} />
+                  <strong>当前分类加载失败</strong>
+                  <p>{failures[tab]}</p>
+                  <Button
+                    onClick={() => void loadAll()}
+                    disabled={loading || !!busy}
+                  >
+                    重试
+                  </Button>
                 </div>
-                <div className="body">
-                  <div className="field-hint">
-                    Skill 是可复用的工作流说明包，包含 SKILL.md 以及可选脚本和模板。
-                    启用后 Agent 会在任务匹配时先读取说明，再按其中的步骤执行。
-                  </div>
-                  {skills.length === 0 ? (
-                    <div className="ext-empty">
-                      <Puzzle size={20} />
-                      <div className="ext-empty-title">还没有安装 Skill</div>
-                      <div className="ext-empty-copy">
-                        选择一个包含 SKILL.md 的文件夹导入。你可以从社区下载 Skill，
-                        也可以为自己的项目编写发布、测试或文档流程。
-                      </div>
-                      <pre className="ext-code">{SKILL_SAMPLE}</pre>
-                    </div>
-                  ) : (
-                    <div className="ext-grid">
-                      {skills.map((skill) => (
-                        <div className="ext-card" key={skill.id}>
-                          <div className="ext-card-head">
-                            <div className="ext-card-title">
-                              <Puzzle size={13} />
-                              <span className="name">{skill.name}</span>
-                            </div>
-                            <div className="ext-card-actions">
-                              <Switch
-                                checked={skill.enabled}
-                                disabled={busy === skill.id}
-                                onChange={() => void toggleSkill(skill)}
-                              />
-                              <IconButton
-                                label="打开 Skill 目录"
-                                size="sm"
-                                onClick={() =>
-                                  void api.openPath(
-                                    skill.path.replace(/[\\/][^\\/]+$/, ""),
-                                  )
-                                }
-                              >
-                                <FolderOpen size={11} />
-                              </IconButton>
-                              <IconButton
-                                label="删除 Skill"
-                                size="sm"
-                                onClick={() => setDeleteSkill(skill)}
-                              >
-                                <Trash2 size={11} />
-                              </IconButton>
-                            </div>
-                          </div>
-                          <div className="ext-card-meta">
-                            <Badge tone={skill.enabled ? "ok" : undefined}>
-                              {skill.enabled ? "已启用" : "已停用"}
-                            </Badge>
-                            {skill.pluginId ? <Badge>PLUGIN</Badge> : null}
-                            <span className="path mono">{skill.path}</span>
-                          </div>
-                          <div className="ext-desc">{skill.description}</div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+              ) : loading && !totals[tab] ? (
+                <div className="xh-empty" role="status">
+                  <Loader2 className="spin" />
+                  正在读取扩展…
                 </div>
-              </section>
-            ) : null}
-
-            {tab === "mcp" ? (
-              <section className="settings-section">
-                <div className="form-section-head">
-                  MCP SERVERS
-                  <span className="right">
-                    <Badge>
-                      {counts.servers}/{servers.length} ENABLED
-                    </Badge>
-                  </span>
+              ) : !list[tab].length && (query || filter !== "all" || owner) ? (
+                <div className="xh-empty">
+                  <Search size={22} />
+                  <strong>没有匹配项</strong>
+                  <Button onClick={clearFilter}>清除筛选</Button>
                 </div>
-                <div className="body">
-                  <div className="field-hint">
-                    MCP 服务器把外部工具接入 Agent。默认每次调用都会请求你的批准；
-                    只有明确开启“自动授权”的服务器才会直接执行。stdio 服务器会在首次
-                    使用时启动，禁用或删除时结束进程。
-                  </div>
-                  {servers.length === 0 ? (
-                    <div className="ext-empty">
-                      <Plug size={20} />
-                      <div className="ext-empty-title">还没有配置 MCP 服务器</div>
-                      <div className="ext-empty-copy">
-                        添加 stdio 命令（例如 npx 启动的 MCP 包）或 Streamable HTTP
-                        服务，保存后刷新工具即可让 Agent 使用。
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="ext-stack">
-                      {servers.map((server) => {
-                        const open = Boolean(expanded[server.id]);
-                        const list = toolsByServer[server.id] ?? [];
-                        return (
-                          <div className="ext-card" key={server.id}>
-                            <div className="ext-card-head">
-                              <button
-                                type="button"
-                                className="ext-expand"
-                                onClick={() => void toggleExpand(server)}
-                              >
-                                {open ? (
-                                  <ChevronDown size={13} />
-                                ) : (
-                                  <ChevronRight size={13} />
-                                )}
-                                <Server size={13} />
-                                <span className="name">{server.name}</span>
-                              </button>
-                              <div className="ext-card-actions">
-                                <Badge tone={mcpStatusTone(server.status)}>
-                                  {server.status.toUpperCase()}
-                                </Badge>
-                                <Badge>{server.transport.toUpperCase()}</Badge>
-                                {server.autoApprove ? (
-                                  <Badge tone="warn">自动授权</Badge>
-                                ) : null}
-                                <Switch
-                                  checked={server.enabled}
-                                  disabled={busy === server.id}
-                                  onChange={() => void toggleServer(server)}
-                                />
-                                <IconButton
-                                  label="刷新工具"
-                                  size="sm"
-                                  disabled={busy === server.id || !server.enabled}
-                                  onClick={() => void refreshServer(server)}
-                                >
-                                  {busy === server.id ? (
-                                    <Loader2
-                                      size={11}
-                                      style={{ animation: "spin .8s linear infinite" }}
-                                    />
-                                  ) : (
-                                    <RefreshCw size={11} />
-                                  )}
-                                </IconButton>
-                                <IconButton
-                                  label="编辑服务器"
-                                  size="sm"
-                                  onClick={() => setDraft(draftFromServer(server))}
-                                >
-                                  <Wrench size={11} />
-                                </IconButton>
-                                <IconButton
-                                  label="删除服务器"
-                                  size="sm"
-                                  onClick={() => setDeleteServer(server)}
-                                >
-                                  <Trash2 size={11} />
-                                </IconButton>
-                              </div>
-                            </div>
-                            <div className="ext-card-meta">
-                              <span className="path mono">
-                                {server.transport === "http"
-                                  ? server.url
-                                  : [server.command, ...server.args].join(" ")}
-                              </span>
-                            </div>
-                            {server.lastError ? (
-                              <div className="ext-error">
-                                <AlertTriangle size={11} /> {server.lastError}
-                              </div>
-                            ) : null}
-                            {open ? (
-                              <div className="ext-tool-list">
-                                {list.length === 0 ? (
-                                  <div className="ext-empty-copy">
-                                    尚未加载工具。点击刷新建立连接。
-                                  </div>
-                                ) : (
-                                  list.map((tool) => (
-                                    <div className="ext-tool" key={tool.name}>
-                                      <span className="ext-tool-name mono" data-i18n-skip>
-                                        {tool.toolName}
-                                      </span>
-                                      {tool.readonly ? (
-                                        <Badge tone="info">READ ONLY</Badge>
-                                      ) : null}
-                                      <span className="ext-tool-desc">
-                                        {tool.description || "无描述"}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        className="ext-tool-test"
-                                        disabled={!server.enabled}
-                                        onClick={() => openToolTest(server, tool)}
-                                      >
-                                        <Play size={9} /> 测试
-                                      </button>
-                                    </div>
-                                  ))
-                                )}
-                              </div>
-                            ) : null}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </section>
-            ) : null}
-
-            {tab === "plugins" ? (
-              <section className="settings-section">
-                <div className="form-section-head">
-                  PLUGIN PACKS
-                  <span className="right">
-                    <Badge>{plugins.length} INSTALLED</Badge>
-                  </span>
-                </div>
-                <div className="body">
-                  <div className="field-hint">
-                    插件包用一个 plugin.json 清单同时分发多个 Skill 与 MCP 服务器。
-                    卸载插件会移除它安装的 Skill、MCP 配置和本地副本，不会影响你的项目文件。
-                  </div>
-                  {plugins.length === 0 ? (
-                    <div className="ext-empty">
-                      <Package size={20} />
-                      <div className="ext-empty-title">还没有安装插件包</div>
-                      <div className="ext-empty-copy">
-                        文件夹根目录放置 plugin.json，声明 skills 与 mcpServers 后即可导入。
-                      </div>
-                      <pre className="ext-code">{PLUGIN_SAMPLE}</pre>
-                    </div>
-                  ) : (
-                    <div className="ext-grid">
-                      {plugins.map((plugin) => (
-                        <div className="ext-card" key={plugin.id}>
-                          <div className="ext-card-head">
-                            <div className="ext-card-title">
-                              <Package size={13} />
-                              <span className="name">{plugin.name}</span>
-                              {plugin.version ? (
-                                <Badge>v{plugin.version}</Badge>
-                              ) : null}
-                            </div>
-                            <div className="ext-card-actions">
-                              <IconButton
-                                label="打开插件目录"
-                                size="sm"
-                                onClick={() => void api.openPath(plugin.path)}
-                              >
-                                <FolderOpen size={11} />
-                              </IconButton>
-                              <IconButton
-                                label="卸载插件"
-                                size="sm"
-                                onClick={() => setDeletePlugin(plugin)}
-                              >
-                                <Trash2 size={11} />
-                              </IconButton>
-                            </div>
-                          </div>
-                          <div className="ext-card-meta">
-                            <Badge tone="ok">{plugin.skills} SKILLS</Badge>
-                            <Badge tone="warn">{plugin.mcpServers} MCP</Badge>
-                          </div>
-                          <div className="ext-desc">
-                            {plugin.description || "没有提供说明"}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </section>
-            ) : null}
-
-            {tab === "registry" ? (
-              <section className="settings-section">
-                <div className="form-section-head">
-                  TOOL REGISTRY
-                  <span className="right">
-                    <Badge>{tools.length} TOOLS</Badge>
-                  </span>
-                </div>
-                <div className="body">
-                  <div className="field-hint">
-                    这是当前 Agent 实际可用的统一工具注册表：内置工具、Skill 加载器与
-                    已启用的 MCP 工具。审批策略在服务端强制执行，不能由模型绕过。
-                  </div>
-                  {(["builtin", "skill", "mcp"] as const).map((source) => (
-                    <div className="ext-registry-group" key={source}>
-                      <div className="ext-registry-head">
-                        {source === "builtin"
-                          ? "内置工具"
-                          : source === "skill"
-                            ? "SKILL 工具"
-                            : "MCP 工具"}
-                        <span className="ext-tab-count">
-                          {groupedTools[source]?.length ?? 0}
+              ) : (
+                <fieldset className="xh-items" disabled={!!busy || loading}>
+                  {tab === "skills" ? (
+                    <section className="settings-section">
+                      <div className="form-section-head">
+                        工作流列表
+                        <span className="right">
+                          <Badge>
+                            <span>已启用</span>{" "}
+                            {skills.filter((s) => s.enabled).length} /{" "}
+                            {skills.length}
+                          </Badge>
                         </span>
                       </div>
-                      <div className="ext-stack">
-                        {(groupedTools[source] ?? []).map((tool) => (
-                          <div className="ext-tool-row" key={tool.name}>
-                            <span
-                              className="ext-tool-name mono"
-                              data-i18n-skip
-                            >
-                              {tool.name}
-                            </span>
-                            <Badge tone={sourceTone(tool.source)}>
-                              {tool.source.toUpperCase()}
-                            </Badge>
-                            {tool.server ? (
-                              <Badge>{tool.server}</Badge>
-                            ) : null}
-                            {tool.readonly ? <Badge tone="info">READ ONLY</Badge> : null}
-                            {tool.requiresApproval ? (
-                              <Badge tone="warn">
-                                <ShieldCheck size={9} /> 需批准
-                              </Badge>
-                            ) : (
-                              <Badge tone="ok">自动</Badge>
-                            )}
-                            <span className="ext-tool-desc">{tool.description}</span>
+                      <div className="body">
+                        <div className="field-hint">
+                          Skill 是可复用的工作流说明包，包含 SKILL.md
+                          以及可选脚本和模板。 启用后 Agent
+                          会在任务匹配时先读取说明，再按其中的步骤执行。
+                        </div>
+                        {skills.length === 0 ? (
+                          <div className="ext-empty">
+                            <Puzzle size={20} />
+                            <div className="ext-empty-title">
+                              还没有安装 Skill
+                            </div>
+                            <div className="ext-empty-copy">
+                              选择一个包含 SKILL.md
+                              的文件夹导入。你可以从社区下载 Skill，
+                              也可以为自己的项目编写发布、测试或文档流程。
+                            </div>
+                            <details className="xh-example">
+                              <summary>查看清单示例</summary>
+                              <pre className="ext-code">{SKILL_SAMPLE}</pre>
+                            </details>
                           </div>
-                        ))}
+                        ) : (
+                          <div className="ext-grid">
+                            {list.skills.map((skill) => (
+                              <article
+                                className="ext-card"
+                                key={skill.id}
+                                aria-label={skill.name}
+                              >
+                                <div className="ext-card-head">
+                                  <div className="ext-card-title">
+                                    <Puzzle size={13} />
+                                    <span className="name">{skill.name}</span>
+                                  </div>
+                                  <div className="ext-card-actions">
+                                    <Switch
+                                      checked={skill.enabled}
+                                      label="启用 Skill"
+                                      disabled={!!busy}
+                                      onChange={() => void toggleSkill(skill)}
+                                    />
+                                    <Button
+                                      size="xs"
+                                      disabled={!!busy}
+                                      onClick={() =>
+                                        void prepare("skill", skill)
+                                      }
+                                    >
+                                      <BookOpen size={13} />
+                                      阅读说明
+                                    </Button>
+                                    <IconButton
+                                      label="打开 Skill 目录"
+                                      size="sm"
+                                      onClick={() =>
+                                        openPath(
+                                          skill.path.replace(
+                                            /[\\/][^\\/]+$/,
+                                            "",
+                                          ),
+                                        )
+                                      }
+                                    >
+                                      <FolderOpen size={11} />
+                                    </IconButton>
+                                    <IconButton
+                                      label="删除 Skill"
+                                      size="sm"
+                                      onClick={() => setDeleteSkill(skill)}
+                                    >
+                                      <Trash2 size={11} />
+                                    </IconButton>
+                                  </div>
+                                </div>
+                                <div className="ext-card-meta">
+                                  <Badge
+                                    tone={skill.enabled ? "ok" : undefined}
+                                  >
+                                    {skill.enabled ? "已启用" : "已停用"}
+                                  </Badge>
+                                  {skill.pluginId ? (
+                                    <Badge>
+                                      {plugins.find(
+                                        (p) => p.id === skill.pluginId,
+                                      )?.name || "插件包"}
+                                    </Badge>
+                                  ) : (
+                                    <Badge>独立安装</Badge>
+                                  )}
+                                  <span className="path mono" data-i18n-skip>
+                                    {skill.path}
+                                  </span>
+                                </div>
+                                <div className="ext-desc" data-i18n-skip="true">
+                                  {skill.description}
+                                </div>
+                              </article>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            ) : null}
+                    </section>
+                  ) : null}
 
-            <div className="ext-footnote">
-              <ShieldCheck size={11} />
-              Skill 与 MCP 配置保存在本机应用数据目录；MCP 认证信息会随配置保存在
-              SQLite 中，请勿在不可信设备上导入未知插件。需要更高安全性时请使用系统凭据
-              管理器保存的密钥，不要在环境变量中写入长期令牌。
+                  {tab === "mcp" ? (
+                    <section className="settings-section">
+                      <div className="form-section-head">
+                        服务器列表
+                        <span className="right">
+                          <Badge>
+                            <span>已启用</span>{" "}
+                            {servers.filter((s) => s.enabled).length} /{" "}
+                            {servers.length}
+                          </Badge>
+                        </span>
+                      </div>
+                      <div className="body">
+                        <div className="field-hint">
+                          MCP 服务器把外部工具接入
+                          Agent。默认每次调用都会请求你的批准；
+                          只有明确开启“自动授权”的服务器才会直接执行。stdio
+                          服务器会在首次 使用时启动，禁用或删除时结束进程。
+                        </div>
+                        {servers.length === 0 ? (
+                          <div className="ext-empty">
+                            <Plug size={20} />
+                            <div className="ext-empty-title">
+                              还没有配置 MCP 服务器
+                            </div>
+                            <div className="ext-empty-copy">
+                              添加 stdio 命令（例如 npx 启动的 MCP 包）或
+                              Streamable HTTP 服务，保存后刷新工具即可让 Agent
+                              使用。
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="ext-stack">
+                            {list.mcp.map((server) => {
+                              const open = Boolean(expanded[server.id]);
+                              const list = toolsByServer[server.id] ?? [];
+                              return (
+                                <div className="ext-card" key={server.id}>
+                                  <div className="ext-card-head">
+                                    <button
+                                      type="button"
+                                      className="ext-expand"
+                                      aria-expanded={open}
+                                      onClick={() => void toggleExpand(server)}
+                                    >
+                                      {open ? (
+                                        <ChevronDown size={13} />
+                                      ) : (
+                                        <ChevronRight size={13} />
+                                      )}
+                                      <Server size={13} />
+                                      <span className="name">
+                                        {server.name}
+                                      </span>
+                                    </button>
+                                    <div className="ext-card-actions">
+                                      <Badge
+                                        tone={
+                                          server.enabled
+                                            ? mcpStatusTone(server.status)
+                                            : undefined
+                                        }
+                                      >
+                                        {serverStatus(server)}
+                                      </Badge>
+                                      <Badge>
+                                        {server.transport.toUpperCase()}
+                                      </Badge>
+                                      {server.autoApprove ? (
+                                        <Badge tone="warn">自动授权</Badge>
+                                      ) : null}
+                                      <Switch
+                                        checked={server.enabled}
+                                        label="启用服务器"
+                                        disabled={!!busy}
+                                        onChange={() =>
+                                          void toggleServer(server)
+                                        }
+                                      />
+                                      <Button
+                                        size="xs"
+                                        disabled={!!busy || !server.enabled}
+                                        onClick={() =>
+                                          void refreshServer(server)
+                                        }
+                                      >
+                                        <RefreshCw size={12} />
+                                        刷新工具
+                                      </Button>
+                                      <IconButton
+                                        label="编辑服务器"
+                                        size="sm"
+                                        disabled={!!busy}
+                                        onClick={() => {
+                                          setDraftError(null);
+                                          setDraft(draftFromServer(server));
+                                        }}
+                                      >
+                                        <Wrench size={11} />
+                                      </IconButton>
+                                      <IconButton
+                                        label="删除服务器"
+                                        size="sm"
+                                        onClick={() => setDeleteServer(server)}
+                                      >
+                                        <Trash2 size={11} />
+                                      </IconButton>
+                                    </div>
+                                  </div>
+                                  <div className="ext-card-meta">
+                                    {server.pluginId && (
+                                      <Badge>
+                                        {plugins.find(
+                                          (p) => p.id === server.pluginId,
+                                        )?.name ?? "插件包"}
+                                      </Badge>
+                                    )}
+                                    <span className="path mono" data-i18n-skip>
+                                      {serverLocation(server)}
+                                    </span>
+                                    {server.lastRefreshedAt && (
+                                      <small>
+                                        <span>上次发现</span> ·{" "}
+                                        <time dateTime={server.lastRefreshedAt}>
+                                          {new Date(
+                                            server.lastRefreshedAt,
+                                          ).toLocaleString()}
+                                        </time>
+                                      </small>
+                                    )}
+                                  </div>
+                                  {server.lastError ? (
+                                    <div className="ext-error">
+                                      <AlertTriangle size={11} />{" "}
+                                      {server.lastError}
+                                    </div>
+                                  ) : null}
+                                  {open ? (
+                                    <div className="ext-tool-list">
+                                      {list.length === 0 ? (
+                                        <div className="ext-empty-copy">
+                                          {toolsByServer[server.id] ===
+                                          undefined
+                                            ? "正在读取缓存…"
+                                            : !server.enabled
+                                              ? "服务器已停用。"
+                                              : server.status === "ready"
+                                                ? "上次发现未返回工具。"
+                                                : "尚未加载工具。点击刷新建立连接。"}
+                                        </div>
+                                      ) : (
+                                        list.map((tool) => (
+                                          <div
+                                            className="ext-tool"
+                                            key={tool.name}
+                                          >
+                                            <span
+                                              className="ext-tool-name mono"
+                                              data-i18n-skip
+                                            >
+                                              {tool.toolName}
+                                            </span>
+                                            {tool.readonly ? (
+                                              <Badge tone="info">
+                                                只读声明
+                                              </Badge>
+                                            ) : null}
+                                            <span
+                                              className="ext-tool-desc"
+                                              data-i18n-skip={
+                                                tool.description
+                                                  ? true
+                                                  : undefined
+                                              }
+                                            >
+                                              {tool.description || "无描述"}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              className="ext-tool-test"
+                                              disabled={!server.enabled}
+                                              onClick={() =>
+                                                openToolTest(server, tool)
+                                              }
+                                            >
+                                              <Play size={9} /> 测试
+                                            </button>
+                                          </div>
+                                        ))
+                                      )}
+                                    </div>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {tab === "plugins" ? (
+                    <section className="settings-section">
+                      <div className="form-section-head">
+                        已安装的插件包
+                        <span className="right">
+                          <Badge>{plugins.length}</Badge>
+                        </span>
+                      </div>
+                      <div className="body">
+                        <div className="field-hint">
+                          插件包用一个 plugin.json 清单同时分发多个 Skill 与 MCP
+                          服务器。 卸载插件会移除它安装的 Skill、MCP
+                          配置和本地副本，不会影响你的项目文件。
+                        </div>
+                        {plugins.length === 0 ? (
+                          <div className="ext-empty">
+                            <Package size={20} />
+                            <div className="ext-empty-title">
+                              还没有安装插件包
+                            </div>
+                            <div className="ext-empty-copy">
+                              文件夹根目录放置 plugin.json，声明 skills 与
+                              mcpServers 后即可导入。
+                            </div>
+                            <details className="xh-example">
+                              <summary>查看清单示例</summary>
+                              <pre className="ext-code">{PLUGIN_SAMPLE}</pre>
+                            </details>
+                          </div>
+                        ) : (
+                          <div className="ext-grid">
+                            {list.plugins.map((plugin) => (
+                              <div className="ext-card" key={plugin.id}>
+                                <div className="ext-card-head">
+                                  <div className="ext-card-title">
+                                    <Package size={13} />
+                                    <span className="name">{plugin.name}</span>
+                                    {plugin.version ? (
+                                      <Badge>v{plugin.version}</Badge>
+                                    ) : null}
+                                  </div>
+                                  <div className="ext-card-actions">
+                                    <IconButton
+                                      label="打开插件目录"
+                                      size="sm"
+                                      onClick={() => openPath(plugin.path)}
+                                    >
+                                      <FolderOpen size={11} />
+                                    </IconButton>
+                                    <IconButton
+                                      label="卸载插件"
+                                      size="sm"
+                                      onClick={() => setDeletePlugin(plugin)}
+                                    >
+                                      <Trash2 size={11} />
+                                    </IconButton>
+                                  </div>
+                                </div>
+                                <div className="ext-card-meta">
+                                  <button
+                                    className="xh-owned"
+                                    onClick={() =>
+                                      switchTab("skills", plugin.id)
+                                    }
+                                  >
+                                    {plugin.skills} Skills{" "}
+                                    <ChevronRight size={11} />
+                                  </button>
+                                  <button
+                                    className="xh-owned"
+                                    onClick={() => switchTab("mcp", plugin.id)}
+                                  >
+                                    {plugin.mcpServers} MCP{" "}
+                                    <ChevronRight size={11} />
+                                  </button>
+                                </div>
+                                <div
+                                  className="ext-desc"
+                                  data-i18n-skip={
+                                    plugin.description ? true : undefined
+                                  }
+                                >
+                                  {plugin.description || "没有提供说明"}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {tab === "registry" ? (
+                    <section className="settings-section">
+                      <div className="form-section-head">
+                        工具声明
+                        <span className="right">
+                          <Badge>{tools.length}</Badge>
+                        </span>
+                      </div>
+                      <div className="body">
+                        <div className="field-hint">
+                          这里展示工具声明；最终是否允许执行，取决于当前任务和审批策略。
+                        </div>
+                        {!tools.length && (
+                          <p className="xh-empty">尚无已注册的工具。</p>
+                        )}
+                        {(["builtin", "skill", "mcp"] as const)
+                          .filter((source) => groupedTools[source]?.length)
+                          .map((source) => (
+                            <div className="ext-registry-group" key={source}>
+                              <div className="ext-registry-head">
+                                {source === "builtin"
+                                  ? "内置工具"
+                                  : source === "skill"
+                                    ? "SKILL 工具"
+                                    : "MCP 工具"}
+                                <span className="ext-tab-count">
+                                  {groupedTools[source]?.length ?? 0}
+                                </span>
+                              </div>
+                              <div className="ext-stack">
+                                {(groupedTools[source] ?? []).map((tool) => (
+                                  <div className="ext-tool-row" key={tool.name}>
+                                    <span
+                                      className="ext-tool-name mono"
+                                      data-i18n-skip
+                                    >
+                                      {tool.name}
+                                    </span>
+                                    <Badge tone={sourceTone(tool.source)}>
+                                      {tool.source.toUpperCase()}
+                                    </Badge>
+                                    {tool.server ? (
+                                      <Badge>
+                                        <span data-i18n-skip>
+                                          {tool.server}
+                                        </span>
+                                      </Badge>
+                                    ) : null}
+                                    {tool.readonly ? (
+                                      <Badge tone="info">只读声明</Badge>
+                                    ) : null}
+                                    {tool.requiresApproval ? (
+                                      <Badge tone="warn">
+                                        <ShieldCheck size={9} />{" "}
+                                        {tool.source === "builtin"
+                                          ? "受审批策略约束"
+                                          : "需批准"}
+                                      </Badge>
+                                    ) : (
+                                      <Badge>
+                                        {tool.source === "mcp"
+                                          ? "自动授权"
+                                          : tool.readonly
+                                            ? "只读调用"
+                                            : "按运行时策略"}
+                                      </Badge>
+                                    )}
+                                    <span
+                                      className="ext-tool-desc"
+                                      data-i18n-skip={
+                                        tool.source === "mcp" ? true : undefined
+                                      }
+                                    >
+                                      {tool.description}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    </section>
+                  ) : null}
+                </fieldset>
+              )}
+              {(tab === "mcp" || tab === "plugins") && (
+                <div className="ext-footnote">
+                  <ShieldCheck size={13} />
+                  <span>
+                    MCP 环境变量和请求头以明文存储在本机 SQLite
+                    中。请避免填写长期密钥。
+                  </span>
+                </div>
+              )}
             </div>
-          </div>
+          </main>
         </div>
       </div>
-
-      <Modal
+      {review && (
+        <PackageReview
+          review={review}
+          busy={busy === "install"}
+          error={reviewError}
+          onClose={() => setReview(null)}
+          onInstall={() => void installReviewed()}
+        />
+      )}
+      <ExtensionDialog
+        busy={busy === "save-mcp"}
         open={draft !== null}
-        onClose={() => setDraft(null)}
-        kicker="MCP SERVER"
+        onClose={() => {
+          if (busy !== "save-mcp") setDraft(null);
+        }}
+        kicker="服务器配置"
         title={draft?.id ? "编辑 MCP 服务器" : "添加 MCP 服务器"}
-        size="lg"
         footer={
           <>
-            <Button onClick={() => setDraft(null)}>取消</Button>
+            <Button
+              disabled={busy === "save-mcp"}
+              onClick={() => setDraft(null)}
+            >
+              取消
+            </Button>
             <Button
               variant="primary"
               onClick={() => void saveDraft()}
@@ -910,7 +1262,15 @@ export function ExtensionsView() {
         }
       >
         {draft ? (
-          <div className="ext-form">
+          <fieldset
+            disabled={busy === "save-mcp"}
+            className="ext-form xh-items"
+          >
+            {draftError && (
+              <div className="xh-error" role="alert">
+                {draftError}
+              </div>
+            )}
             <div className="ext-presets">
               <span className="field-label">快速模板</span>
               <Button
@@ -971,7 +1331,9 @@ export function ExtensionsView() {
                 />
               </Field>
               <Field label="传输方式">
-                <Select
+                <select
+                  className="input"
+                  aria-label="传输方式"
                   value={draft.transport}
                   onChange={(event) =>
                     setDraft({
@@ -983,7 +1345,7 @@ export function ExtensionsView() {
                 >
                   <option value="stdio">stdio（本地进程）</option>
                   <option value="http">Streamable HTTP</option>
-                </Select>
+                </select>
               </Field>
             </div>
             {draft.transport === "stdio" ? (
@@ -1064,6 +1426,7 @@ export function ExtensionsView() {
                   </span>
                 </span>
                 <Switch
+                  label="启用服务器"
                   checked={draft.enabled}
                   onChange={(enabled) => setDraft({ ...draft, enabled })}
                 />
@@ -1076,31 +1439,45 @@ export function ExtensionsView() {
                   </span>
                 </span>
                 <Switch
+                  label="自动授权"
                   checked={draft.autoApprove}
-                  onChange={(autoApprove) => setDraft({ ...draft, autoApprove })}
+                  onChange={(autoApprove) =>
+                    setDraft({ ...draft, autoApprove })
+                  }
                 />
               </label>
             </div>
             <div className="warning-box">
               保存后工具缓存会清空。点击服务器卡片上的刷新按钮重新连接并加载工具。
             </div>
-          </div>
+          </fieldset>
         ) : null}
-      </Modal>
+      </ExtensionDialog>
 
-      <Modal
+      <ExtensionDialog
+        busy={testing}
         open={toolTest !== null}
-        onClose={() => setToolTest(null)}
-        kicker="MCP TOOL TEST"
+        onClose={() => {
+          testEpoch.current++;
+          setToolTest(null);
+        }}
+        kicker="手动调用"
         title={
           toolTest
             ? `测试工具 · ${toolTest.server.name} / ${toolTest.tool.toolName}`
             : "测试工具"
         }
-        size="lg"
         footer={
           <>
-            <Button onClick={() => setToolTest(null)}>关闭</Button>
+            <Button
+              disabled={testing}
+              onClick={() => {
+                testEpoch.current++;
+                setToolTest(null);
+              }}
+            >
+              关闭
+            </Button>
             <Button
               variant="primary"
               disabled={testing}
@@ -1129,6 +1506,7 @@ export function ExtensionsView() {
               <Textarea
                 rows={6}
                 className="mono"
+                disabled={testing}
                 value={testArgs}
                 onChange={(event) => setTestArgs(event.target.value)}
                 data-i18n-skip
@@ -1147,52 +1525,57 @@ export function ExtensionsView() {
             ) : null}
           </div>
         ) : null}
-      </Modal>
+      </ExtensionDialog>
 
-      <ConfirmDialog
+      <ConfirmRemoval
         open={deleteSkill !== null}
         title="删除 Skill"
         message={
           <>
-            将删除 <strong>{deleteSkill?.name}</strong> 及其本地副本。项目文件不会被修改。
+            将删除 <strong>{deleteSkill?.name}</strong>{" "}
+            及其本地副本。项目文件不会被修改。
           </>
         }
+        loading={!!busy}
         confirmLabel="删除"
         danger
         onCancel={() => setDeleteSkill(null)}
         onConfirm={() => {
-          if (deleteSkill) void removeSkill(deleteSkill);
+          if (deleteSkill && !busy) void removeSkill(deleteSkill);
         }}
       />
-      <ConfirmDialog
+      <ConfirmRemoval
         open={deleteServer !== null}
         title="删除 MCP 服务器"
         message={
           <>
-            将删除 <strong>{deleteServer?.name}</strong> 的配置、工具缓存并结束进程。
+            将删除 <strong>{deleteServer?.name}</strong>{" "}
+            的配置、工具缓存并结束进程。
           </>
         }
+        loading={!!busy}
         confirmLabel="删除"
         danger
         onCancel={() => setDeleteServer(null)}
         onConfirm={() => {
-          if (deleteServer) void removeServer(deleteServer);
+          if (deleteServer && !busy) void removeServer(deleteServer);
         }}
       />
-      <ConfirmDialog
+      <ConfirmRemoval
         open={deletePlugin !== null}
         title="卸载插件包"
         message={
           <>
-            将卸载 <strong>{deletePlugin?.name}</strong> 以及它安装的 Skill 和 MCP
-            服务器。你的项目文件不会被修改。
+            将卸载 <strong>{deletePlugin?.name}</strong> 以及它安装的 Skill 和
+            MCP 服务器。你的项目文件不会被修改。
           </>
         }
+        loading={!!busy}
         confirmLabel="卸载"
         danger
         onCancel={() => setDeletePlugin(null)}
         onConfirm={() => {
-          if (deletePlugin) void removePlugin(deletePlugin);
+          if (deletePlugin && !busy) void removePlugin(deletePlugin);
         }}
       />
     </div>

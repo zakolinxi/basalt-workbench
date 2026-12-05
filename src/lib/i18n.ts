@@ -5,6 +5,8 @@ import { componentDictionaries } from "./locales-components";
 import { libDictionaries } from "./locales-lib";
 import { providerDictionaries } from "./locales-providers";
 import { imageDictionaries } from "./locales-images";
+import { conversationStrings } from "./locales-conversations";
+import { preferenceStrings } from "./locales-preferences";
 import { extensionDictionaries } from "./locales-extensions";
 
 type TranslatedLanguage = Exclude<Language, "zh-CN">;
@@ -18,6 +20,8 @@ const dictionaries: Record<TranslatedLanguage, Record<string, string>> = {
     ...providerDictionaries["en-US"],
     ...imageDictionaries["en-US"],
     ...extensionDictionaries["en-US"],
+    ...preferenceStrings("en-US"),
+    ...conversationStrings("en-US"),
   },
   "ja-JP": {
     ...baseDictionaries["ja-JP"],
@@ -27,6 +31,8 @@ const dictionaries: Record<TranslatedLanguage, Record<string, string>> = {
     ...providerDictionaries["ja-JP"],
     ...imageDictionaries["ja-JP"],
     ...extensionDictionaries["ja-JP"],
+    ...preferenceStrings("ja-JP"),
+    ...conversationStrings("ja-JP"),
   },
   "ko-KR": {
     ...baseDictionaries["ko-KR"],
@@ -36,6 +42,8 @@ const dictionaries: Record<TranslatedLanguage, Record<string, string>> = {
     ...providerDictionaries["ko-KR"],
     ...imageDictionaries["ko-KR"],
     ...extensionDictionaries["ko-KR"],
+    ...preferenceStrings("ko-KR"),
+    ...conversationStrings("ko-KR"),
   },
 };
 
